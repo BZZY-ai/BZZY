@@ -213,20 +213,42 @@ acceptance guarantee; it does not reserve output twice against an independent
 input allowance.
 A provider can also cap the serialized request *body* in bytes independently of
 the token window — DeepSeek's `/responses` gateway returns `413 … Failed to
-buffer the request body: length limit exceeded` — which accumulated
-full-resolution images or very large tool outputs can exceed while the token
-count stays moderate. Token-window compaction does not address this: the window
-is not the constraint, and the heaviest items (a just-captured screenshot, a
-large command dump) are usually the most recent, which compaction retains. Such a
-rejection classifies as `request_too_large`. During a goal run it pauses the goal
-for explicit recovery. During an ordinary chat it fails that chat without
-replaying it or changing a separately blocked saved goal. In either case, the
-next explicit chat or goal run rotates the oversized native thread before any
-read/resume and rebuilds from the bounded text state capsule (objective,
-task-state and evidence references). The image/blob payloads are not replayed;
-the goal, scope, spent budget and saved findings/evidence are preserved. Older
-sessions with a saved `request_too_large` failure or paused-goal reason get the
-same one-time rotation. A blocked goal still needs an explicit owner continue.
+buffer the request body: length limit exceeded`, observed just above ~50 MiB.
+Codex resends the whole history on every request (`store: false`), and inline
+media stays in that history as base64 `input_image` parts (view_image and MCP
+screenshots inside `function_call_output`). A measured vision-heavy hunt carried
+53 screenshots (48 MB of base64) beside ~3 MB of text, so every request grew until
+the gateway rejected it. Token-window compaction cannot bound bytes, and rotating
+the thread after a rejection only restarts that growth.
+
+Every API-key Codex request therefore leaves through a per-engine loopback
+request guard (`model-request-guard.js`), the single wire choke point:
+- When the inline media in a request exceeds 8 MiB, the oldest media is replaced
+  by a short text note until at most 4 MiB remains; the newest part is always
+  kept by this budget. Omissions are sticky, so the resent prefix changes only
+  when a new batch is trimmed and provider prompt caches keep hitting.
+- The whole body is kept under 32 MiB, omitting further media if needed.
+- On an upstream 413 the guard learns the rejected size (persisted per upstream
+  for 14 days), tightens its limits, trims and retries before Codex sees the
+  rejection; a last retry omits all inline media. Only a body that still cannot
+  shrink (no media left) returns the provider's 413.
+Codex keeps its full local history and the files on disk are unchanged; only the
+request omits earlier media. The guard forwards to the one configured upstream,
+adds no credentials (Codex supplies its own Authorization header), stores and
+logs no bodies or headers, and listens on loopback only. With network capture,
+guard traffic is unrecorded model traffic. If the guard cannot listen, the run
+connects to the provider directly as before.
+
+A remaining 413 classifies as `request_too_large`. During a goal run it pauses
+the goal for explicit recovery. During an ordinary chat it fails that chat
+without replaying it or changing a separately blocked saved goal. In either
+case, the next explicit chat or goal run rotates the oversized native thread
+before any read/resume and rebuilds from the bounded text state capsule
+(objective, task-state and evidence references). The image/blob payloads are
+not replayed; the goal, scope, spent budget and saved findings/evidence are
+preserved. Older sessions with a saved `request_too_large` failure or
+paused-goal reason get the same one-time rotation. A blocked goal still needs an
+explicit owner continue.
 Before native thread start/resume, Core can replace bulky derived recovery maps,
 historical project records and reports in the execution preprompt with a bounded
 current-state map and authorized detail references. The complete original

@@ -11,6 +11,7 @@ import { digest, putRecord, appendEvent, now } from './database.js';
 import { artifact } from './evidence.js';
 import { assertScopeOperation } from './program-scope.js';
 import { diagnosticRedactor } from './diagnostic-redaction.js';
+import { isModelRequestGuardUrl } from './model-request-guard.js';
 
 const sensitive = /authorization|cookie|password|passwd|secret|token|api[-_]?key/i;
 export function redactedHeaders(headers) { return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, sensitive.test(k) ? '[redacted]' : v])); }
@@ -106,7 +107,10 @@ export class TrafficRecorder {
     let url;
     try { url = new URL(value); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Unsupported proxy URL.'); }
     catch { response.writeHead(400); response.end('Invalid target'); return; }
-    const excluded = modelHost(url.hostname, this.provider), id = randomUUID(), started = Date.now();
+    // Codex reaches the provider through the engine's loopback request guard;
+    // that is model traffic (never recorded) and a long-lived stream.
+    const guarded = isModelRequestGuardUrl(url.href);
+    const excluded = guarded || modelHost(url.hostname, this.provider), id = randomUUID(), started = Date.now();
     const requestHash = createHash('sha256'), responseHash = createHash('sha256'); let requestBytes = 0, responseBytes = 0;
     const headers = { ...request.headers, host: url.host }; delete headers['proxy-authorization']; delete headers['proxy-connection'];
     const entry = { id, sessionId: this.session.id, method: request.method, url: redactedUrl(url.href), requestHeaders: redactedHeaders(headers), startedAt: now(), provenance: 'proxy-observed' };
@@ -122,7 +126,7 @@ export class TrafficRecorder {
         putRecord('traffic', id, result); this.emit('network.response', result);
       });
     });
-    upstream.setTimeout(60000, () => upstream.destroy(new Error('Proxy upstream timeout.')));
+    if (!guarded) upstream.setTimeout(60000, () => upstream.destroy(new Error('Proxy upstream timeout.')));
     upstream.on('socket', socket => { this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); });
     upstream.on('error', error => { if (!response.headersSent) response.writeHead(502); response.end(); if (!excluded) { putRecord('traffic', id, { ...entry, error: error.message }); this.emit('network.error', { ...entry, message: error.message }); } });
     request.on('data', chunk => { requestBytes += chunk.length; requestHash.update(chunk); }); request.pipe(upstream);

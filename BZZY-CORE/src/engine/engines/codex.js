@@ -34,6 +34,7 @@ import { beginSessionCost, observeSessionCost } from '../session-cost.js';
 import { preflightGoalScope, programScopePermissionProfile, programScopeDisabledFeatures } from '../program-scope.js';
 import { inside } from '../evidence.js';
 import { canonicalGoalStatus } from '../goal-state.js';
+import { ModelRequestGuard } from '../model-request-guard.js';
 
 export { codexHome } from '../auth.js';
 
@@ -203,7 +204,7 @@ export function externalMcpServers() {
   }
   return servers;
 }
-export function codexLaunch(provider, session, options = {}) {
+export function codexLaunch(provider, session, options = {}, { modelBaseUrl } = {}) {
   // Derive this only from local owner receipts and the canonical saved session;
   // neither caller options nor portable historical state select the profile.
   const scopeAdmission = preflightGoalScope(session, options);
@@ -362,7 +363,9 @@ export function codexLaunch(provider, session, options = {}) {
     override('model_catalog_json', catalogPath);
     override('model_provider', 'bzzy_api');
     override('model_providers.bzzy_api.name', provider.name);
-    override('model_providers.bzzy_api.base_url', provider.baseUrl);
+    // The engine's loopback request guard bounds request-body bytes before
+    // they reach the provider (see model-request-guard.js).
+    override('model_providers.bzzy_api.base_url', modelBaseUrl || provider.baseUrl);
     override('model_providers.bzzy_api.env_key', 'BZZY_PROVIDER_API_KEY');
     override('model_providers.bzzy_api.wire_api', 'responses');
     override('model_providers.bzzy_api.requires_openai_auth', false);
@@ -433,7 +436,8 @@ export class CodexEngine {
         recordBackendDiagnostics(this.session, { method: 'model-context-metadata', outcome: metadata.provenance?.source || 'unavailable',
           model: this.session.model, contextBudget: { metadata: metadata.provenance, changed: metadata.changed } });
       }
-      const launchConfig = codexLaunch(this.provider, this.session, this.options);
+      const modelBaseUrl = this.provider.auth === 'api-key' && this.provider.baseUrl ? await this.openRequestGuard() : undefined;
+      const launchConfig = codexLaunch(this.provider, this.session, this.options, { modelBaseUrl });
       this.programScopeAdmission = launchConfig.scopeAdmission;
       if (launchConfig.contextBudget.source === 'conservative-local-fallback' && !this.contextFallbackNoticed) {
         this.contextFallbackNoticed = true;
@@ -580,6 +584,32 @@ export class CodexEngine {
       }
       this.resumedThread = resumed;
     } catch (error) { throw markBackendStartupFailure(error, startupStage); }
+  }
+
+  // Every API-key request leaves through this loopback guard, which bounds the
+  // resent inline media and the whole body before the provider's byte cap can
+  // reject it. Without it (listen failure) the run connects directly as before.
+  async openRequestGuard() {
+    if (this.requestGuard?.server) return this.requestGuard.baseUrl;
+    try {
+      this.requestGuard = await new ModelRequestGuard(this.provider.baseUrl, { onAdjust: details => this.requestGuardAdjusted(details) }).open();
+      return this.requestGuard.baseUrl;
+    } catch {
+      this.requestGuard = null;
+      recordBackendDiagnostics(this.session, { method: 'model-request-guard', outcome: 'unavailable', reason: 'loopback-listen-failed' });
+      return undefined;
+    }
+  }
+
+  requestGuardAdjusted(details) {
+    recordBackendDiagnostics(this.session, { method: 'model-request-guard', outcome: details.outcome, budgetState: details });
+    const mib = bytes => `${(bytes / 1048576).toFixed(1)} MiB`;
+    if (details.outcome === 'upstream-rejected-size') {
+      this.ui.event('info', { message: `The provider rejected a ${mib(details.bodyBytes)} request body as too large. BZZY is resending it with older images omitted and will keep later requests under that size.` });
+    } else if (details.outcome === 'media-trimmed' && !this.requestGuardNoticed) {
+      this.requestGuardNoticed = true;
+      this.ui.event('info', { message: `Older images are left out of model requests to stay under the provider's request-size limit (${details.newlyOmitted} omitted, ${mib(details.omittedBytes)}). The newest images are kept and the files on disk are unchanged.` });
+    }
   }
 
   assertAgentPermissions(result) {
@@ -1084,6 +1114,8 @@ export class CodexEngine {
     this.metadataAbort?.abort();
     this.closing ||= this.rpc?.close() || Promise.resolve();
     await this.closing; this.session.backendProcess = null;
+    const guard = this.requestGuard; this.requestGuard = null;
+    await guard?.close();
   }
 
   async steer(text) {
