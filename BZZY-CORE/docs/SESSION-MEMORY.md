@@ -112,15 +112,40 @@ directory and no tools, native commands, account operations or network tool acce
 
 Defaults: 20,000 tokens and 45 seconds per job (the per-job ceiling), 100,000
 tokens per UTC day, one compaction request at a time, and 2,048 UTF-8 bytes per
-summary. Each request reserves the conservative per-node estimate (bounded input
-plus the full summary), not the whole per-job ceiling, so an interrupted attempt
-that is charged its full reservation cannot drain the daily budget away from the
-remaining nodes. Requests reserve daily usage before dispatch. Host limits bound
-scheduling, wall time and accepted output; native backends cannot guarantee an
-exact billing ceiling. Reported overages are charged. Unknown usage
-conservatively consumes the reservation;
-uncertain dispatched failures require explicit resume. Restart never blindly
-replays an uncertain paid request.
+summary. A request carries two separate amounts:
+
+- The **attempt ceiling** is where the backend stops itself. It is the job's
+  whole remaining budget (`attemptBudget.tokenBudget`), never the reservation.
+- The **reservation** (`reservedTokens`) is what the request holds from the
+  daily budget and is charged in full when its outcome is unknown. It is the
+  expected cost of one request, not the per-job ceiling, so an interrupted
+  attempt cannot drain the daily budget away from the remaining nodes.
+
+The reservation starts from the dispatch estimate (`estimatedTokens`: the bytes
+Core supplies plus the full summary). A real request costs more than that,
+because the native backend adds its own base instructions and tool schemas and
+the model spends reasoning tokens: measured summaries used 10,000–16,000 tokens
+against a 6,000–12,000 estimate. Each measured request therefore calibrates a
+per-route overhead (`core.session.compactor.route-usage`) that later
+reservations add to the estimate. Calibration only sizes the reservation; it
+never lowers the ceiling or refuses a node.
+
+The two amounts must stay separate. Passing the reservation to the backend as
+its ceiling made every summary cross that limit on its first usage report and
+interrupt itself after the model had already answered, so no model summary was
+ever published while each attempt was still paid for.
+
+Requests reserve daily usage before dispatch. Host limits bound scheduling, wall
+time and accepted output; native backends cannot guarantee an exact billing
+ceiling. Reported overages are charged. A request that reaches its ceiling is a
+measured budget stop (`budget_limited`, `job_budget`) charged what it reported,
+not an uncertain request. A retry is not dispatched when the job budget left is
+below what its previous attempt measurably cost or, when that usage is unknown,
+below the expected cost of the request on its route; the node keeps its host
+extract. A first attempt is never refused on an expectation. Unknown usage
+conservatively consumes the reservation; uncertain
+dispatched failures require explicit resume. Restart never blindly replays an
+uncertain paid request.
 
 A summary that is clean but longer than the 2,048-byte budget is trimmed to a
 safe sentence/line boundary and kept (marked `truncated`), instead of discarding

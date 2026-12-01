@@ -93,7 +93,18 @@ export async function runRestrictedDocumentModel({ source, selection, prompt, in
       return engine.run(prompt, { goal: false });
     }), aborted]);
     if (controller.signal.aborted) throw controller.signal.reason;
-    if (engine.interrupted || result?.interrupted) throw fail('DOCUMENT_CANCELLED', 'Document generation was interrupted.');
+    if (engine.interrupted || result?.interrupted) {
+      // The adapter stops itself once reported usage reaches the caller's
+      // ceiling. That usage is known, so this is a budget stop with a measured
+      // cost; reporting it as an interruption of unknown cost made callers park
+      // the request as uncertain and charge a guess. Every other interruption
+      // keeps its unknown usage.
+      const reported = draft.usage?.tokens ?? result?.tokens;
+      if (engine.stopReason === 'token_limit' && draft.usage?.available === true && Number.isSafeInteger(reported) && reported >= 0) {
+        throw Object.assign(fail('DOCUMENT_BUDGET', 'Document generation token limit reached.'), { tokens: reported, usageAvailable: true });
+      }
+      throw fail('DOCUMENT_CANCELLED', 'Document generation was interrupted.');
+    }
     completed = true;
     const tokens = draft.usage?.tokens || result?.tokens || 0;
     const usageAvailable = Number.isSafeInteger(tokens) && tokens >= 0 && (draft.usage?.available === true || Number.isSafeInteger(result?.tokens));

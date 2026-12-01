@@ -46,6 +46,29 @@ test('final measured document usage reaches the source compactor ledger even wit
   assert.equal(sessionCompactionCost(source.id).estimatedUsd, null);
 });
 
+test('a stop at the token ceiling reports its measured usage, while other interruptions keep unknown usage', async () => {
+  const stopped = ({ stopReason, usage }) => class {
+    constructor(_provider, draft, options, ui) { this.draft = draft; this.options = options; this.ui = ui; }
+    async run() {
+      if (usage) this.draft.usage = usage;
+      this.ui.event('text', { text: 'A complete answer the host must not accept.' });
+      this.interrupted = true; this.stopReason = stopReason;
+    }
+    async close() {}
+  };
+  const run = Engine => runRestrictedDocumentModel({ source, prompt: 'Only supplied synthetic state.', instructions: 'Assess supplied state without tools.',
+    budget: { tokenBudget: 5000, runtimeSeconds: 30 }, Engine });
+  await assert.rejects(run(stopped({ stopReason: 'token_limit', usage: { tokens: 6200, available: true } })), error => {
+    assert.equal(error.code, 'DOCUMENT_BUDGET'); assert.equal(error.tokens, 6200); assert.equal(error.usageAvailable, true); return true;
+  });
+  for (const fixture of [{ stopReason: 'token_limit' }, { stopReason: 'token_limit', usage: { tokens: 6200, available: false } },
+    { stopReason: 'document_cancelled', usage: { tokens: 6200, available: true } }]) {
+    await assert.rejects(run(stopped(fixture)), error => {
+      assert.equal(error.code, 'DOCUMENT_CANCELLED'); assert.equal(error.tokens, undefined); assert.equal(error.usageAvailable, undefined); return true;
+    });
+  }
+});
+
 test('close failures, including malformed thrown values, cannot replace the trusted primary startup error', async () => {
   for (const cleanupError of [new Error('SYNTHETIC_PRIVATE_CLEANUP_DETAIL'), { path: 'SYNTHETIC_PRIVATE_PATH' }, undefined]) {
     const initial = primary();

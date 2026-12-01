@@ -77,6 +77,27 @@ function clearRouteHealth(selection) {
   const key = routeKey(selection);
   if (getRecord(ROUTEHEALTH, key)) putRecord(ROUTEHEALTH, key, { selection: selection || null, consecutiveFailures: 0, nextRouteAttemptAt: null, lastClearedAt: now() });
 }
+// Measured request overhead per summarizer route. The dispatch estimate counts
+// only the bytes BZZY supplies (instructions, prompt, bounded output). The
+// native backend adds its own base instructions and tool schemas to every
+// request and the model spends reasoning tokens, so a real summary costs more
+// than that estimate (copa/yarbo/strategy: 10–16 K tokens measured against a
+// 6–12 K estimate). Completed measurements calibrate the difference, so the
+// daily reservation — and the conservative charge of an unknown outcome —
+// tracks what a request on this route actually costs. It only sizes the
+// reservation: the per-job budget stays the ceiling and never depends on it.
+const ROUTEUSAGE = 'core.session.compactor.route-usage';
+function routeOverhead(selection) {
+  const value = getRecord(ROUTEUSAGE, routeKey(selection))?.overheadTokens;
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+function observeRouteUsage(selection, estimated, measured) {
+  if (!Number.isSafeInteger(estimated) || estimated < 0 || !Number.isSafeInteger(measured) || measured < 0) return;
+  const key = routeKey(selection), prior = getRecord(ROUTEUSAGE, key), sample = Math.max(0, measured - estimated);
+  const known = Number.isSafeInteger(prior?.overheadTokens) && prior.overheadTokens >= 0;
+  putRecord(ROUTEUSAGE, key, { selection: selection || null, overheadTokens: known ? Math.round(prior.overheadTokens * 0.7 + sample * 0.3) : sample,
+    samples: Math.min((Number.isSafeInteger(prior?.samples) ? prior.samples : 0) + 1, 1000000), lastTokens: measured, lastEstimatedTokens: estimated, updatedAt: now() });
+}
 // A navigation summary that is clean but longer than the budget is trimmed to a
 // safe sentence/line boundary and kept, instead of discarding a paid call and
 // recharging a retry. Only integrity failures (empty, control characters, a
@@ -535,15 +556,30 @@ async function runJob(id, { runModel, canRun, authAvailable }) {
     // uncertain request. Fall back to the host extract instead of dispatching a
     // doomed short attempt; the first attempt still gets the full budget.
     const runtimeExhausted = remainingMs <= 0 || prior.attempts >= 1 && remainingMs < MIN_DISPATCH_RUNTIME_MS;
-    if (available < estimated || runtimeExhausted || prior.attempts >= 3) return updateJob(prior, {
+    // A retry resends the same source after earlier attempts have spent part of
+    // the job budget. If what is left is below what the previous attempt
+    // measurably cost — or, when that attempt's usage is unknown, below what a
+    // request for this node is expected to cost on this route — the retry can
+    // only be cut off at the ceiling after it has been paid for. Keep the host
+    // extract instead. A first attempt is never refused on an expectation.
+    const expected = estimated + routeOverhead(prior.selection);
+    const priorMeasured = prior.attempts >= 1 && prior.usage?.available === true && Number.isSafeInteger(prior.usage.tokens) ? prior.usage.tokens : 0;
+    const retryNeed = prior.attempts >= 1 ? priorMeasured || expected : 0;
+    if (available < estimated || runtimeExhausted || retryNeed > available || prior.attempts >= 3) return updateJob(prior, {
       state: 'budget_limited', error: available < estimated ? 'COMPACTOR_INPUT_BUDGET' : 'COMPACTOR_BUDGET', estimatedTokens: estimated, reasonPaused: 'job_budget' }, db);
-    // Reserve the conservative per-node estimate, not the whole per-job budget.
-    // An interrupted attempt is charged its full reservation (settle(), uncertain
-    // outcome), so reserving the 20000-token job ceiling for a ~6000-token node
-    // let a handful of preempted attempts drain the daily budget and lock out the
-    // rest (copa-airlines: 53/60 nodes died COMPACTOR_DAILY_BUDGET). The estimate
-    // already bounds the dispatched model spend; available stays the hard ceiling.
-    const reserved = Math.min(available, estimated);
+    // Two different amounts, which must not be collapsed into one number.
+    //  - The reservation is what this attempt holds from the daily budget and is
+    //    charged in full when its outcome is unknown (settle(), uncertain
+    //    outcome). It is the expected cost of one request, not the per-job
+    //    budget: reserving the 20000-token ceiling for every node let a handful
+    //    of preempted attempts drain the day and lock out the rest
+    //    (copa-airlines: 53/60 nodes died COMPACTOR_DAILY_BUDGET).
+    //  - The attempt ceiling below is the point where the backend stops itself.
+    //    It is the job's whole remaining budget. Passing the reservation as the
+    //    ceiling made every real summary (10–16 K measured tokens) cross a
+    //    ~6 K limit on its first usage report and interrupt itself after the
+    //    model had already answered: zero model summaries, each one paid for.
+    const reserved = Math.min(available, expected);
     const usage = sessionCompactionUsage();
     if (usage.remainingTokens < reserved) return updateJob(prior, { state: 'retry_wait', error: 'COMPACTOR_DAILY_BUDGET', reasonPaused: 'daily_budget',
       nextAttemptAt: new Date(Date.parse(`${usage.day}T00:00:00Z`) + 86400000).toISOString() }, db);
@@ -556,11 +592,19 @@ async function runJob(id, { runModel, canRun, authAvailable }) {
     putRecord(USAGE, usage.day, { day: usage.day, tokensUsed: usage.tokensUsed, reservedTokens: usage.reservedTokens + reserved }, db);
     return updateJob(prior, { state: 'running', scheduleReason: null, error: null, retryOutcome: null,
       runner: processIdentity(), lease: randomUUID(), startedAt: now(), dispatched: false,
-      reservationId, usageSettled: false, attemptBudget: { tokenBudget: reserved, runtimeSeconds: remainingMs / 1000 } }, db);
+      reservationId, usageSettled: false, reservedTokens: reserved, estimatedTokens: estimated,
+      attemptBudget: { tokenBudget: available, runtimeSeconds: remainingMs / 1000 } }, db);
   });
   if (!job || job.state !== 'running') return job;
   const controller = new AbortController(); active.set(id, { controller, sessionId: job.sessionId });
-  let timer, monitor, measured, dispatched = false, modelPending;
+  let timer, monitor, measured, dispatched = false, modelPending, calibrated = false;
+  // Derived accounting only: a calibration write can never change the outcome
+  // of the summary that produced the measurement.
+  const calibrate = () => {
+    if (calibrated || !dispatched || measured === undefined) return;
+    calibrated = true;
+    try { observeRouteUsage(job.selection, job.estimatedTokens, measured); } catch { /* The next measured request recalibrates. */ }
+  };
   try {
     let output = cached;
     if (!output && shortMaterial(material)) output = { text: validSummary(material.inputText), selection: { provider: 'host', model: 'verbatim', effort: 'none' }, usage: { tokens: 0, available: true } };
@@ -578,7 +622,7 @@ async function runJob(id, { runModel, canRun, authAvailable }) {
         instructions: INSTRUCTIONS, signal: controller.signal, budget: job.attemptBudget }));
       const result = await Promise.race([modelPending, aborted]);
       measured = result?.usageAvailable === true && Number.isSafeInteger(result.tokens) && result.tokens >= 0 ? result.tokens : undefined;
-      settle(job, measured);
+      settle(job, measured); calibrate();
       if (controller.signal.aborted) throw controller.signal.reason;
       if (measured > job.attemptBudget.tokenBudget) throw fail('COMPACTOR_BUDGET', 'The reported usage exceeded the compactor budget.');
       const coerced = coerceSummary(result?.text);
@@ -595,7 +639,7 @@ async function runJob(id, { runModel, canRun, authAvailable }) {
     return publicJob(published);
   } catch (error) {
     if (error.code === 'DOCUMENT_BUDGET' && error.usageAvailable === true && Number.isSafeInteger(error.tokens) && error.tokens >= 0) measured = error.tokens;
-    settle(job, dispatched ? measured : 0);
+    settle(job, dispatched ? measured : 0); calibrate();
     const current = getRecord(JOB, id);
     if (current.state !== 'running' || current.lease !== job.lease) return publicJob(current);
     if (staleGeneration(current)) return publicJob(updateJob(current, { state: 'cancelled', reasonPaused: 'memory_rebuilt',

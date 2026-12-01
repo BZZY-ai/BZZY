@@ -147,9 +147,11 @@ test('host concurrency is one and daily tokens are reserved before dispatch', as
   queue(); let started, release;
   const began = new Promise(resolve => { started = resolve; }), held = new Promise(resolve => { release = resolve; });
   const pending = processSessionCompactions({ runModel: async () => { started(); return held; } }); await began;
-  // The reservation is the conservative per-node estimate, not the per-job ceiling.
-  assert.ok(job().attemptBudget.tokenBudget > 0 && job().attemptBudget.tokenBudget < 20000);
-  assert.equal(sessionCompactionUsage().reservedTokens, job().attemptBudget.tokenBudget);
+  // Two deliberately different amounts: the reservation is the expected cost of
+  // one request, while the attempt ceiling is the job's whole remaining budget.
+  assert.equal(job().attemptBudget.tokenBudget, 20000);
+  assert.ok(job().reservedTokens > 0 && job().reservedTokens < 20000);
+  assert.equal(sessionCompactionUsage().reservedTokens, job().reservedTokens);
   assert.deepEqual(await processSessionCompactions({ runModel: () => assert.fail('No second concurrent dispatch') }), []);
   release(summary()); await pending; assert.equal(sessionCompactionUsage().reservedTokens, 0);
 });
@@ -166,7 +168,7 @@ test('unknown successful usage consumes the whole reservation conservatively', a
 test('completed helper overage charges actual reported tokens even when the helper rejects its output budget', async () => {
   queue(); let closed = false;
   class Engine {
-    constructor(provider, draft, options, ui) { this.ui = ui; assert.ok(options.tokenBudget > 1000 && options.tokenBudget < 20000); }
+    constructor(provider, draft, options, ui) { this.ui = ui; assert.equal(options.tokenBudget, 20000, 'the backend ceiling is the per-job budget, not the reservation'); }
     async run() { this.ui.event('text', { text: summary().text }); return { tokens: 23000 }; }
     async close() { closed = true; }
   }
@@ -176,6 +178,87 @@ test('completed helper overage charges actual reported tokens even when the help
   assert.equal(sessionCompactionUsage().tokensUsed, 23000); assert.equal(sessionCompactionUsage().reservedTokens, 0);
   assert.equal(getRecord('core.session.memory.node', result.nodeId).state, 'pending');
   assert.equal(readSessionMemory(session).items[0].provenance, 'host-extractive-v2'); assert.equal(closed, true);
+});
+
+// Regression (44287aba): the reservation was passed to the backend as its token
+// ceiling. A real summary costs more than the byte-based reservation, so the
+// adapter interrupted itself on the first usage report and every model summary
+// was discarded as an uncertain request. These drive the real Codex usage path.
+const nativeSummary = totalTokens => class extends CodexEngine {
+  async run() {
+    this.notification('thread/tokenUsage/updated', { tokenUsage: {
+      total: { inputTokens: totalTokens - 1500, cachedInputTokens: 0, outputTokens: 1500, totalTokens } } });
+    this.ui.event('text', { text: summary().text }); return { tokens: totalTokens };
+  }
+};
+
+test('a summary that costs more than its reservation but fits the per-job budget is published', async () => {
+  queue(); const Engine = nativeSummary(11500);
+  const [result] = await processSessionCompactions({ runModel: input => runRestrictedDocumentModel({ ...input, Engine }) });
+  assert.equal(result.state, 'completed'); assert.equal(result.error, null); assert.equal(result.reasonPaused, null);
+  assert.ok(result.reservedTokens < 11500, 'the fixture reproduces a request that costs more than its reservation');
+  assert.equal(result.attemptBudget.tokenBudget, 20000);
+  assert.deepEqual(result.usage, { tokens: 11500, available: true, chargedTokens: 11500, conservative: false });
+  assert.equal(getRecord('core.session.memory.node', result.nodeId).state, 'ready');
+  assert.equal(sessionMemoryStatus(session).modelSummaries, 1);
+  assert.equal(sessionCompactionUsage().tokensUsed, 11500); assert.equal(sessionCompactionUsage().reservedTokens, 0);
+  assert.equal(sessionCompactionStatus(session).cost.complete, true);
+});
+
+test('usage that reaches the per-job budget is a measured budget stop, not an uncertain request', async () => {
+  queue(); const Engine = nativeSummary(21000);
+  const [result] = await processSessionCompactions({ runModel: input => runRestrictedDocumentModel({ ...input, Engine }) });
+  assert.equal(result.state, 'budget_limited'); assert.equal(result.error, 'COMPACTOR_BUDGET'); assert.equal(result.reasonPaused, 'job_budget');
+  assert.equal(result.lastError.code, 'DOCUMENT_BUDGET');
+  assert.deepEqual(result.usage, { tokens: 21000, available: true, chargedTokens: 21000, conservative: false });
+  assert.equal(sessionCompactionUsage().tokensUsed, 21000); assert.equal(sessionCompactionUsage().reservedTokens, 0);
+  assert.equal(getRecord('core.session.memory.node', result.nodeId).state, 'pending');
+  assert.equal(readSessionMemory(session).items[0].provenance, 'host-extractive-v2');
+});
+
+test('measured requests calibrate later reservations without lowering the attempt ceiling', async () => {
+  queue(session, { count: 16 }); assert.equal(listRecords(JOB).length, 2);
+  const [first] = await processSessionCompactions({ runModel: async () => summary(12000) });
+  assert.equal(first.state, 'completed'); assert.equal(first.reservedTokens, first.estimatedTokens, 'an unmeasured route reserves the dispatch estimate');
+  const overhead = 12000 - first.estimatedTokens; assert.ok(overhead > 0);
+  let ceiling;
+  const [second] = await processSessionCompactions({ runModel: async input => { ceiling = input.budget.tokenBudget; return summary(12000); } });
+  assert.equal(second.state, 'completed'); assert.notEqual(second.id, first.id);
+  assert.equal(second.reservedTokens, second.estimatedTokens + overhead, 'the reservation tracks what a request on this route measurably costs');
+  assert.equal(ceiling, 20000); assert.equal(second.attemptBudget.tokenBudget, 20000);
+  assert.equal(getRecord('core.session.compactor.reservation', second.reservationId).tokens, second.reservedTokens);
+  assert.equal(sessionCompactionUsage().tokensUsed, 24000);
+});
+
+test('a retry the remaining job budget cannot pay for keeps the host extract instead of a doomed dispatch', async () => {
+  configureSessionCompaction({ tokenBudget: 30000 }, { expectedRevision: 0 }); queue(); let calls = 0;
+  const [rejected] = await processSessionCompactions({ runModel: async () => { calls++; return { text: 'Rejected summary with a control byte.\x07', tokens: 16000, usageAvailable: true }; } });
+  assert.equal(rejected.state, 'retry_wait'); assert.equal(rejected.totalTokensUsed, 16000);
+  assert.ok(30000 - 16000 >= rejected.estimatedTokens, 'the byte estimate alone would still admit this retry');
+  putRecord(JOB, rejected.id, { ...getRecord(JOB, rejected.id), nextAttemptAt: null });
+  const [limited] = await processSessionCompactions({ runModel: () => assert.fail('The retry cannot finish inside the remaining job budget') });
+  assert.equal(limited.state, 'budget_limited'); assert.equal(limited.error, 'COMPACTOR_BUDGET'); assert.equal(limited.reasonPaused, 'job_budget');
+  assert.equal(calls, 1); assert.equal(limited.attempts, 1); assert.equal(sessionCompactionUsage().tokensUsed, 16000);
+  assert.equal(listRecords('core.session.compactor.reservation').length, 1);
+});
+
+test('a resumed uncertain request is not dispatched when the job budget left is below what the route measurably costs', async () => {
+  configureSessionCompaction({ tokenBudget: 30000 }, { expectedRevision: 0 }); queue(session, { count: 16 });
+  const [measured] = await processSessionCompactions({ runModel: async () => summary(16000) });
+  assert.equal(measured.state, 'completed');
+  const [uncertain] = await processSessionCompactions({ runModel: async () => { throw new Error('Synthetic lost response.'); } });
+  assert.equal(uncertain.reasonPaused, 'uncertain_request'); assert.equal(uncertain.usage.conservative, true);
+  assert.equal(uncertain.totalTokensUsed, uncertain.estimatedTokens + (16000 - measured.estimatedTokens), 'an unknown outcome is charged the calibrated reservation');
+  resume();
+  const left = 30000 - uncertain.totalTokensUsed;
+  assert.ok(left >= uncertain.estimatedTokens && left < uncertain.totalTokensUsed, 'only the measured route cost shows that this retry cannot finish');
+  const [limited] = await processSessionCompactions({ runModel: () => assert.fail('The retry cannot finish inside the remaining job budget') });
+  assert.equal(limited.id, uncertain.id); assert.equal(limited.state, 'budget_limited'); assert.equal(limited.error, 'COMPACTOR_BUDGET');
+  assert.equal(listRecords('core.session.compactor.reservation').length, 2);
+  // A larger owner budget makes the same retry affordable again.
+  configureSessionCompaction({ tokenBudget: 60000 }, { expectedRevision: 1 }); resume();
+  const [completed] = await processSessionCompactions({ runModel: async () => summary(16000) });
+  assert.equal(completed.id, uncertain.id); assert.equal(completed.state, 'completed');
 });
 
 test('daily exhaustion defers requests until the next UTC day', async () => {
