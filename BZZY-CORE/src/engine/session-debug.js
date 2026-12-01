@@ -28,7 +28,7 @@ const recordFields = ['id', 'sessionId', 'parentSessionId', 'goalId', 'workerSes
   'error', 'exitCode', 'durationMs', 'signature', 'symptom', 'rootCause', 'fixSteps', 'sourceIds', 'memoryId', 'proposedText',
   'changedFiles', 'omittedPrivate', 'omittedOversize', 'newSkills', 'updates', 'migration', 'modelRoute', 'enabled',
   'totalReads', 'notModifiedReads', 'deliveredKnowledgeItems', 'emptyBriefReads', 'repeatedReads', 'responseSha256', 'section', 'reads',
-  'failureKind', 'requestOutcome',
+  'failureKind', 'requestOutcome', 'outputDiagnostics', 'expectedTokens', 'reservedTokens', 'attemptBudget',
   'omissions', 'omissionPolicy', 'workspaceOmissions', 'workspaceChanges', 'inspectionError', 'inspectionAuthority', 'snapshotId'];
 const eventFields = [...recordFields, 'text', 'message', 'error', 'code', 'name', 'input', 'detail', 'action', 'outcome', 'round',
   'runId', 'version', 'callId', 'durationMs', 'skills', 'agents', 'tools', 'model', 'provider', 'effort', 'resource', 'discovery', 'definition',

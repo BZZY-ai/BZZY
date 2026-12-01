@@ -142,9 +142,14 @@ export function queueLearningReview(session, { reason, sourceId, requestId, eval
   const input = { sessionId: source.id, projectId: project.id, reason, sourceId, evaluation: evaluation || null, runId, goalId };
   const result = reserveRequest(`learning:${project.id}`, requestId || digest(input), input, db => {
     const automatic = !['explicit', 'evaluation'].includes(reason), scopeKey = goalId ? `goal:${goalId}` : `chat:${runId || 'legacy'}`;
+    // A review deferred by queue capacity or the daily budget was never sent to
+    // a model, so later triggers for the same scope join it. Otherwise a day
+    // without budget piles up one stale job per trigger, and that backlog would
+    // spend the next day's budget before any current work is reviewed.
     const pending = listRecords(kind, { sessionId: source.id, states: ['queued', 'paused'] }).find(job =>
       automatic && !['explicit', 'evaluation'].includes(job.reason) && job.projectId === project.id && job.goalId === goalId && (job.scopeKey || scopeKey) === scopeKey && job.version === 2
-      && job.selection?.provider && !job.reviewStarted && !job.dispatchedAt && !job.reservationId && (job.state === 'queued' || job.reasonPaused === 'queue_limit'));
+      && job.selection?.provider && !job.reviewStarted && !job.dispatchedAt && !job.reservationId
+      && (job.state === 'queued' || ['queue_limit', 'daily_budget'].includes(job.reasonPaused)));
     if (pending) {
       const triggers = [...(pending.triggers || [{ reason: pending.reason, sourceId: pending.sourceId }]), { reason, sourceId }];
       const record = { ...pending, throughSeq, runId, triggers: triggers.slice(-40), triggerCount: (pending.triggerCount || 1) + 1,
@@ -300,68 +305,210 @@ function reviewPrompt(context) {
 Return JSON only: {"lessons":[{"kind":"hypothesis|failed_approach|decision","statement":"...","rationale":"...","evidence":["artifact-id"],"sourceIds":["source-id"]}],"skills":[{"name":"lowercase-hyphenated-name","domain":"security|general (optional; default security)","description":"When it applies","instructions":"A reusable procedure with prerequisites, checks, limitations and stop conditions","sourceIds":["source-id"]}],"profiles":[{"target":"user|host","text":"Explicit reusable preference or expiring machine fact","reason":"Why it is a correction worth reviewing","sourceId":"user-message-event-id"}]}. At most 4 lessons, 2 skills and 2 optional profile proposals. Profile proposals need explicit user-message support: never infer personal details, account identifiers, target facts or credentials. They remain pending owner review. Never propose a confirmed truth or global activation. Keep project identifiers out of proposed skill instructions; project evidence stays in the private records.
 Prefer a narrow correction to an actually loaded skill, then an existing class method, and create a new skill only for a distinct reusable procedure. Write lessons, not incident logs: keep prerequisites, ordered steps, decisive verification, limitations and the mechanism behind a pitfall. Never add a rule solely because a transient retry worked. A failure followed by success establishes an observed sequence, not a proven cause. No change remains valid even after difficult work when the method is not reusable or evidence is insufficient. Do not invent output to satisfy a quota.
 Optional output arrays: "resolutions":[{"signatureHash":"host-packet-signature","symptom":"...","rootCause":"Unverified explanation, when supported","fixSteps":["..."],"sourceIds":["packet-source-id"],"evidenceIds":["artifact-id"]}], and "skillUpdates":[{"skillId":"...","baseVersion":"...","baseRevision":1,"rationale":"...","sourceIds":["packet-source-id"],"ops":[{"op":"replace_text","find":"exact existing text","replace":"..."}]}]. At most four resolutions and two updates. Only host-supplied exact skill bases may be patched; updates are staged for review, never activated by this request. Preserve security constraints and stop conditions. Resolution signatures must appear in the packet, and root causes remain hypotheses.
+SOURCE ID RULES: "sourceIds" may contain only these record IDs, copied exactly: ${JSON.stringify(context.material.map(item => item.sourceId))}. "evidence" and "evidenceIds" may contain only the IDs of records whose type is "artifact": ${JSON.stringify([...context.allowedEvidence])}; use [] when none applies. An identifier nested inside a record is not a source ID. Answer with the single JSON object and nothing else: no Markdown fence, no commentary.
 PACKET COVERAGE (JSON):\n${JSON.stringify(context.coverage || {})}
 HISTORICAL RECORDS (JSON):\n${JSON.stringify(context.material)}`;
 }
-function parseReview(text, context) {
-  let result;
-  try { result = JSON.parse(text.trim()); } catch { throw error('INVALID_LEARNING_OUTPUT', 'Learning output must be JSON.'); }
-  if (!result || Object.keys(result).some(key => !['lessons', 'skills', 'profiles', 'resolutions', 'skillUpdates'].includes(key)) || !Array.isArray(result.lessons) || result.lessons.length > 4 || !Array.isArray(result.skills) || result.skills.length > 2 || result.profiles !== undefined && (!Array.isArray(result.profiles) || result.profiles.length > 2) ||
-    result.resolutions !== undefined && (!Array.isArray(result.resolutions) || result.resolutions.length > 4) || result.skillUpdates !== undefined && (!Array.isArray(result.skillUpdates) || result.skillUpdates.length > 2)) throw error('INVALID_LEARNING_OUTPUT', 'Invalid learning result shape.');
-  result.profiles ||= [];
-  result.resolutions ||= []; result.skillUpdates ||= [];
-  const ids = new Set(context.material.map(item => item.sourceId));
-  const refs = item => {
-    if (!Array.isArray(item.sourceIds) || !item.sourceIds.length || item.sourceIds.length > 12 || item.sourceIds.some(id => !ids.has(id))) throw error('INVALID_LEARNING_OUTPUT', 'Learning results require inspected source IDs.');
-  };
-  for (const lesson of result.lessons) {
-    if (Object.keys(lesson).some(key => !['kind', 'statement', 'rationale', 'evidence', 'sourceIds'].includes(key)) || !['hypothesis', 'failed_approach', 'decision'].includes(lesson.kind)) throw error('INVALID_LEARNING_OUTPUT', 'Learning cannot assert confirmed truth.');
-    bounded(lesson.statement, 2000, 'lesson'); bounded(lesson.rationale || '', 2000, 'lesson rationale'); refs(lesson);
-    if (!Array.isArray(lesson.evidence) || lesson.evidence.length > 12 || lesson.evidence.some(id => !context.allowedEvidence.has(id))) throw error('INVALID_LEARNING_OUTPUT', 'Learning evidence is outside the source session.');
+// ---- Reviewer output contract ----------------------------------------------
+// A review used to be all-or-nothing: one proposal with an uninspected source
+// ID, a fifth lesson, a Markdown fence or an invalid optional skill patch
+// discarded every valid lesson in the same response after the request had been
+// paid for (yarbo: 14 of 17 completed reviews rejected; strategy: 7 of 7).
+// Each proposal is now checked on its own. What may be stored is unchanged: a
+// lesson is only ever a hypothesis, failed approach or decision; every stored
+// source and evidence ID was inspected in this packet; nothing the credential
+// sanitizer would alter is kept. Text is never rewritten. Fields outside the
+// schema and citations that were not inspected are removed; a proposal left
+// without an inspected source, or failing any other clause, is dropped and
+// counted; and the review still fails when nothing usable remains.
+const reviewLimits = { lessons: 4, skills: 2, profiles: 2, resolutions: 4, skillUpdates: 2 };
+const reviewScanLimit = 16;
+const plainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const cleanText = (value, maximum) => typeof value === 'string' && Boolean(value.trim()) && Buffer.byteLength(value) <= maximum && !/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value);
+const rejectProposal = clause => { throw Object.assign(new Error(clause), { reviewClause: clause }); };
+const invalidOutput = (message, outputDiagnostics) => Object.assign(error('INVALID_LEARNING_OUTPUT', message), { outputDiagnostics });
+const credentialFree = value => digest(sanitizeLearningValue(value)) === digest(value);
+
+// Index of the brace closing the object opened at `start`, ignoring braces
+// inside JSON strings; -1 when it never closes.
+function objectEnd(text, start) {
+  let depth = 0, quoted = false;
+  for (let index = start; index < text.length; index++) {
+    const character = text[index];
+    if (quoted) { if (character === '\\') index++; else if (character === '"') quoted = false; continue; }
+    if (character === '"') quoted = true;
+    else if (character === '{') depth++;
+    else if (character === '}' && --depth === 0) return index;
   }
-  for (const candidate of result.skills) {
-    if (Object.keys(candidate).some(key => !['name', 'domain', 'description', 'instructions', 'sourceIds'].includes(key)) || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(candidate.name) || candidate.name.length > 64 || candidate.domain !== undefined && !['security', 'general'].includes(candidate.domain)) throw error('INVALID_LEARNING_OUTPUT', 'Invalid learning skill.');
-    bounded(candidate.description, 1024, 'skill description'); bounded(candidate.instructions, 12000, 'skill instructions'); refs(candidate);
-  }
-  for (const proposal of result.profiles) {
-    if (Object.keys(proposal).some(key => !['target', 'text', 'reason', 'sourceId'].includes(key)) || !['user', 'host'].includes(proposal.target)) throw error('INVALID_LEARNING_OUTPUT', 'Invalid profile proposal.');
-    bounded(proposal.text, 1600, 'profile proposal'); bounded(proposal.reason, 1000, 'profile reason');
-    if (!context.material.some(item => item.sourceId === proposal.sourceId && item.type === 'message.user') ||
-        /https?:\/\/|\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b\d{1,3}(?:\.\d{1,3}){3}\b/i.test(proposal.text + ' ' + proposal.reason) ||
-        (proposal.text + ' ' + proposal.reason).includes(context.project.root)) throw error('INVALID_LEARNING_OUTPUT', 'Profile proposals must reference a user correction without private target/account data.');
-  }
-  for (const item of [...result.resolutions, ...result.skillUpdates]) {
-    if (!item || typeof item !== 'object' || Array.isArray(item)) throw error('INVALID_LEARNING_OUTPUT', 'Learning proposals must be bounded objects.');
-    refs(item);
-  }
-  for (const resolution of result.resolutions) {
-    if (Object.keys(resolution).some(key => !['signatureHash', 'symptom', 'rootCause', 'fixSteps', 'sourceIds', 'evidenceIds'].includes(key)) ||
-        !context.packet?.signatures?.some(item => item.signatureHash === resolution.signatureHash) ||
-        !Array.isArray(resolution.fixSteps) || !resolution.fixSteps.length || resolution.fixSteps.length > 12 ||
-        !Array.isArray(resolution.evidenceIds || []) || (resolution.evidenceIds || []).some(id => !context.allowedEvidence.has(id))) throw error('INVALID_LEARNING_OUTPUT', 'Resolution proposals require a host signature and inspected evidence.');
-    bounded(resolution.symptom, 1500, 'resolution symptom');
-    if (resolution.rootCause) bounded(resolution.rootCause, 2000, 'proposed root cause');
-    for (const step of resolution.fixSteps) bounded(step, 1500, 'resolution step');
-  }
-  for (const update of result.skillUpdates) {
-    const base = context.packet?.skills?.find(item => item.skillId === update.skillId && item.version === update.baseVersion && item.revision === update.baseRevision);
-    if (Object.keys(update).some(key => !['skillId', 'baseVersion', 'baseRevision', 'rationale', 'sourceIds', 'ops'].includes(key)) || !base ||
-        !update.sourceIds.includes(base.sourceId) || !Array.isArray(update.ops) || !update.ops.length || update.ops.length > 8) throw error('INVALID_LEARNING_OUTPUT', 'Skill updates require an exact inspected base.');
-    bounded(update.rationale, 2000, 'skill update rationale');
-    for (const operation of update.ops) {
-      if (!operation || typeof operation !== 'object' || Array.isArray(operation) || Object.keys(operation).some(key => !['op', 'path', 'find', 'replace', 'heading', 'text'].includes(key)) ||
-          !['replace_text', 'append_section', 'write_reference'].includes(operation.op)) throw error('INVALID_LEARNING_OUTPUT', 'Invalid staged skill operation.');
-      if (operation.op === 'replace_text') {
-        bounded(operation.find, 12000, 'skill match');
-        if (typeof operation.replace !== 'string' || Buffer.byteLength(operation.replace) > 12000) throw error('INVALID_LEARNING_OUTPUT', 'Invalid replacement text.');
-      } else {
-        bounded(operation.text, 12000, 'skill update text');
-        if (operation.op === 'append_section') bounded(operation.heading, 240, 'skill section heading');
-      }
+  return -1;
+}
+// Reviewers are told to answer with bare JSON, and a model still wraps it in a
+// Markdown fence or adds a sentence often enough to matter. Locate the single
+// proposal object; its content is validated exactly as bare JSON is.
+function reviewEnvelope(text) {
+  const source = typeof text === 'string' ? text.trim() : '';
+  const object = value => { try { const parsed = JSON.parse(value); return plainObject(parsed) ? parsed : null; } catch { return null; } };
+  let value = object(source);
+  if (value) return { value, envelope: 'json' };
+  const fenced = /^```[A-Za-z0-9_-]*[ \t]*\r?\n([\s\S]*?)\r?\n?```$/.exec(source);
+  if (fenced && (value = object(fenced[1].trim()))) return { value, envelope: 'fenced' };
+  for (let start = source.indexOf('{'), tries = 0; start !== -1 && tries < 8; tries++) {
+    const end = objectEnd(source, start);
+    if (end !== -1) {
+      value = object(source.slice(start, end + 1));
+      if (value && Object.keys(reviewLimits).some(key => Object.hasOwn(value, key))) return { value, envelope: 'extracted' };
     }
+    start = source.indexOf('{', (end === -1 ? start : end) + 1);
   }
-  if (digest(sanitizeLearningValue(result)) !== digest(result)) throw error('INVALID_LEARNING_OUTPUT', 'Learning output contains private credentials.');
-  return result;
+  return null;
+}
+// The source IDs a proposal may cite: the packet's own record IDs. An
+// identifier nested inside one inspected record (an episode attempt, for
+// example) and a record ID written without its type prefix both name exactly
+// one inspected record, so they resolve to that record's ID. An identifier
+// that appears in two records resolves to neither.
+function reviewReferences(context) {
+  const ids = new Set(context.material.map(item => item.sourceId)), aliases = new Map(), ambiguous = new Set();
+  const alias = (id, sourceId) => {
+    if (typeof id !== 'string' || id.length < 8 || id.length > 160 || ids.has(id)) return;
+    if (aliases.has(id) && aliases.get(id) !== sourceId) ambiguous.add(id); else aliases.set(id, sourceId);
+  };
+  const collect = (value, sourceId, depth) => {
+    if (!value || typeof value !== 'object' || depth > 4) return;
+    if (Array.isArray(value)) { for (const child of value.slice(0, 256)) collect(child, sourceId, depth + 1); return; }
+    alias(value.id, sourceId);
+    for (const child of Object.values(value)) collect(child, sourceId, depth + 1);
+  };
+  for (const item of context.material) {
+    alias(/^[a-z][a-z-]*:(.+)$/.exec(item.sourceId)?.[1], item.sourceId);
+    for (const [key, child] of Object.entries(item)) if (key !== 'sourceId') collect(child, item.sourceId, 1);
+  }
+  for (const id of ambiguous) aliases.delete(id);
+  return { ids, aliases };
+}
+function inspectedRefs(value, references, diagnostics) {
+  if (!Array.isArray(value)) rejectProposal('source_ids');
+  // Exact record IDs are kept as written. A resolved identifier never adds a
+  // second copy of a record that is already cited, in either order.
+  const result = [], resolvedIds = new Set();
+  for (const id of value.slice(0, 64)) {
+    if (typeof id === 'string' && references.ids.has(id)) { if (!resolvedIds.has(id)) result.push(id); continue; }
+    const resolved = typeof id === 'string' ? references.aliases.get(id) : undefined;
+    if (resolved === undefined) { diagnostics.filtered.sourceIds++; continue; }
+    diagnostics.filtered.aliasedSourceIds++;
+    if (!result.includes(resolved)) { result.push(resolved); resolvedIds.add(resolved); }
+  }
+  if (!result.length) rejectProposal('source_ids');
+  return result.slice(0, 12);
+}
+// Evidence is a claim of support. A citation that is not an inspected artifact
+// of this packet is removed, which only ever weakens the claim.
+function inspectedEvidence(value, context, diagnostics) {
+  if (value == null) return [];
+  if (!Array.isArray(value)) { diagnostics.filtered.evidence++; return []; }
+  const result = [];
+  for (const id of value.slice(0, 64)) {
+    if (typeof id === 'string' && context.allowedEvidence.has(id)) result.push(id); else diagnostics.filtered.evidence++;
+  }
+  return result.slice(0, 12);
+}
+const reviewValidators = {
+  lessons(item, context, references, diagnostics) {
+    if (!plainObject(item)) rejectProposal('not_object');
+    // Stored lessons are always hypotheses. A proposal that claims more than
+    // that is not downgraded and kept; it is not stored at all.
+    if (item.truth !== undefined && item.truth !== 'hypothesis' || item.verified === true || item.confirmed === true || item.verification != null) rejectProposal('asserted_truth');
+    if (!['hypothesis', 'failed_approach', 'decision'].includes(item.kind)) rejectProposal('kind');
+    if (!cleanText(item.statement, 2000) || !cleanText(item.rationale, 2000)) rejectProposal('text_bounds');
+    const sourceIds = inspectedRefs(item.sourceIds, references, diagnostics);
+    const lesson = { kind: item.kind, statement: item.statement, rationale: item.rationale, evidence: inspectedEvidence(item.evidence, context, diagnostics), sourceIds };
+    if (!credentialFree(lesson)) rejectProposal('credentials');
+    diagnostics.ignoredFields += Object.keys(item).filter(key => !Object.hasOwn(lesson, key)).length;
+    return lesson;
+  },
+  skills(item, context, references, diagnostics) {
+    if (!plainObject(item)) rejectProposal('not_object');
+    if (typeof item.name !== 'string' || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(item.name) || item.name.length > 64) rejectProposal('skill_name');
+    if (!cleanText(item.description, 1024) || !cleanText(item.instructions, 12000)) rejectProposal('text_bounds');
+    const sourceIds = inspectedRefs(item.sourceIds, references, diagnostics);
+    const skill = { name: item.name, ...(['security', 'general'].includes(item.domain) ? { domain: item.domain } : {}),
+      description: item.description, instructions: item.instructions, sourceIds };
+    if (!credentialFree(skill)) rejectProposal('credentials');
+    diagnostics.ignoredFields += Object.keys(item).filter(key => !Object.hasOwn(skill, key)).length;
+    return skill;
+  },
+  profiles(item, context) {
+    if (!plainObject(item) || Object.keys(item).some(key => !['target', 'text', 'reason', 'sourceId'].includes(key)) || !['user', 'host'].includes(item.target)) rejectProposal('profile_shape');
+    if (!cleanText(item.text, 1600) || !cleanText(item.reason, 1000)) rejectProposal('text_bounds');
+    if (!context.material.some(source => source.sourceId === item.sourceId && source.type === 'message.user')) rejectProposal('profile_source');
+    if (/https?:\/\/|\b[^\s@]+@[^\s@]+\.[^\s@]+\b|\b\d{1,3}(?:\.\d{1,3}){3}\b/i.test(item.text + ' ' + item.reason) ||
+        (item.text + ' ' + item.reason).includes(context.project.root)) rejectProposal('profile_private');
+    const proposal = { target: item.target, text: item.text, reason: item.reason, sourceId: item.sourceId };
+    if (!credentialFree(proposal)) rejectProposal('credentials');
+    return proposal;
+  },
+  resolutions(item, context, references, diagnostics) {
+    if (!plainObject(item) || Object.keys(item).some(key => !['signatureHash', 'symptom', 'rootCause', 'fixSteps', 'sourceIds', 'evidenceIds'].includes(key))) rejectProposal('resolution_shape');
+    if (!context.packet?.signatures?.some(signature => signature.signatureHash === item.signatureHash)) rejectProposal('resolution_signature');
+    if (!Array.isArray(item.fixSteps) || !item.fixSteps.length || item.fixSteps.length > 12) rejectProposal('resolution_shape');
+    if (!cleanText(item.symptom, 1500) || item.rootCause && !cleanText(item.rootCause, 2000) || item.fixSteps.some(step => !cleanText(step, 1500))) rejectProposal('text_bounds');
+    const sourceIds = inspectedRefs(item.sourceIds, references, diagnostics);
+    const resolution = { signatureHash: item.signatureHash, symptom: item.symptom, ...(item.rootCause ? { rootCause: item.rootCause } : {}),
+      fixSteps: item.fixSteps, sourceIds, ...(item.evidenceIds == null ? {} : { evidenceIds: inspectedEvidence(item.evidenceIds, context, diagnostics) }) };
+    if (!credentialFree(resolution)) rejectProposal('credentials');
+    return resolution;
+  },
+  skillUpdates(item, context, references, diagnostics) {
+    if (!plainObject(item) || Object.keys(item).some(key => !['skillId', 'baseVersion', 'baseRevision', 'rationale', 'sourceIds', 'ops'].includes(key))) rejectProposal('update_shape');
+    const base = context.packet?.skills?.find(skill => skill.skillId === item.skillId && skill.version === item.baseVersion && skill.revision === item.baseRevision);
+    if (!base) rejectProposal('update_base');
+    const sourceIds = inspectedRefs(item.sourceIds, references, diagnostics);
+    if (!sourceIds.includes(base.sourceId)) rejectProposal('update_base');
+    if (!cleanText(item.rationale, 2000)) rejectProposal('text_bounds');
+    if (!Array.isArray(item.ops) || !item.ops.length || item.ops.length > 8) rejectProposal('update_ops');
+    for (const operation of item.ops) {
+      if (!plainObject(operation) || Object.keys(operation).some(key => !['op', 'path', 'find', 'replace', 'heading', 'text'].includes(key)) ||
+          !['replace_text', 'append_section', 'write_reference'].includes(operation.op)) rejectProposal('update_ops');
+      if (operation.op === 'replace_text') {
+        if (!cleanText(operation.find, 12000) || typeof operation.replace !== 'string' || Buffer.byteLength(operation.replace) > 12000) rejectProposal('update_ops');
+      } else if (!cleanText(operation.text, 12000) || operation.op === 'append_section' && !cleanText(operation.heading, 240)) rejectProposal('update_ops');
+    }
+    const update = { skillId: item.skillId, baseVersion: item.baseVersion, baseRevision: item.baseRevision, rationale: item.rationale, sourceIds, ops: item.ops };
+    if (!credentialFree(update)) rejectProposal('credentials');
+    return update;
+  },
+};
+// Returns the validated proposals and a receipt of what was dropped. The
+// receipt holds fixed clause names and counts only, never model text, so it is
+// safe to keep on the job and makes a rejection measurable.
+function parseReview(text, context) {
+  const diagnostics = { version: 1, envelope: 'invalid', proposed: {}, accepted: {}, rejected: {},
+    filtered: { sourceIds: 0, aliasedSourceIds: 0, evidence: 0 }, ignoredFields: 0 };
+  const found = reviewEnvelope(text);
+  if (!found) throw invalidOutput('Learning output must be JSON.', { ...diagnostics, clause: 'json' });
+  const { value } = found, names = Object.keys(reviewLimits), keys = Object.keys(value);
+  diagnostics.envelope = found.envelope;
+  diagnostics.ignoredFields += keys.filter(key => !names.includes(key)).length;
+  if (keys.length && !keys.some(key => names.includes(key))) throw invalidOutput('Invalid learning result shape.', { ...diagnostics, clause: 'shape' });
+  const references = reviewReferences(context), result = {};
+  for (const name of names) {
+    const supplied = value[name], items = Array.isArray(supplied) ? supplied : [], accepted = [], rejected = {};
+    const reject = (clause, count = 1) => { rejected[clause] = (rejected[clause] || 0) + count; };
+    if (supplied != null && !Array.isArray(supplied)) reject('not_array');
+    for (const [index, item] of items.entries()) {
+      if (index >= reviewScanLimit || accepted.length >= reviewLimits[name]) { reject('over_limit', items.length - index); break; }
+      try { accepted.push(reviewValidators[name](item, context, references, diagnostics)); }
+      catch (failure) { reject(typeof failure?.reviewClause === 'string' ? failure.reviewClause : 'invalid'); }
+    }
+    result[name] = accepted;
+    diagnostics.proposed[name] = items.length + (rejected.not_array || 0);
+    diagnostics.accepted[name] = accepted.length;
+    if (Object.keys(rejected).length) diagnostics.rejected[name] = rejected;
+  }
+  const total = counts => Object.values(counts).reduce((sum, count) => sum + count, 0);
+  if (total(diagnostics.proposed) > 0 && total(diagnostics.accepted) === 0) throw invalidOutput('No proposal in the learning output passed validation.', { ...diagnostics, clause: 'no_valid_proposal' });
+  if (!credentialFree(result)) throw invalidOutput('Learning output contains private credentials.', { ...diagnostics, clause: 'credentials' });
+  return { parsed: result, diagnostics };
 }
 
 // Existing adapters handle authentication privately. The model receives no tool
@@ -404,7 +551,14 @@ export async function runRestrictedLearningModel({ session, prompt, budget, sign
     if (signal?.aborted) { abort(); throw signal.reason; }
     const result = await engine.run(prompt, { goal: false });
     if (signal?.aborted) throw signal.reason;
-    if (engine.interrupted || result?.interrupted) throw error('LEARNING_BUDGET', 'Learning execution was interrupted.');
+    if (engine.interrupted || result?.interrupted) {
+      // The adapter stops itself once reported usage reaches the review's
+      // ceiling, so that usage is known. Carry it with the failure: the caller
+      // then charges what was measured instead of a conservative guess.
+      const reported = draft.usage?.tokens ?? result?.tokens;
+      throw Object.assign(error('LEARNING_BUDGET', 'Learning execution was interrupted.'),
+        engine.stopReason === 'token_limit' && draft.usage?.available === true && Number.isSafeInteger(reported) && reported >= 0 ? { tokens: reported, usageAvailable: true } : {});
+    }
     return { text, tokens: draft.usage?.tokens || result?.tokens || 0, usageAvailable: draft.usage?.available === true || Number.isSafeInteger(result?.tokens) };
   } catch (error) {
     const failure = backendStartupFailure(error);
@@ -461,21 +615,65 @@ function scheduleReason(job, source, settings = learningSettings()) {
   return null;
 }
 
+// Measured cost of one operation on a pinned reviewer route, kept apart for
+// reviews and fixture evaluations because they spend differently. It is the
+// only honest answer to "can this attempt finish?": BZZY cannot compute the
+// native backend's own request overhead or the model's reasoning tokens.
+const ROUTE_USAGE = 'core.learning.route-usage', ROUTE_USAGE_FRESH_MS = 86400000;
+const usageKey = job => digest([job.providerFingerprint, job.selection, job.reason === 'evaluation' ? 'evaluation' : 'review']);
+// `fresh` bounds how long a measurement may refuse work on its own. Refused
+// jobs produce no new measurement, so without it one unusually expensive
+// operation could lock a route out until the owner noticed. After a day a
+// single attempt runs again and re-measures.
+function routeUsage(job) {
+  const record = getRecord(ROUTE_USAGE, usageKey(job)), typical = Number.isSafeInteger(record?.typicalTokens) && record.typicalTokens > 0 ? record.typicalTokens : 0;
+  return { typical, fresh: typical > 0 && Date.now() - Date.parse(record.updatedAt) < ROUTE_USAGE_FRESH_MS };
+}
+function observeLearningUsage(job, tokens) {
+  if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
+  // Derived accounting only: it never changes the outcome that produced it.
+  try {
+    const key = usageKey(job), prior = getRecord(ROUTE_USAGE, key), known = Number.isSafeInteger(prior?.typicalTokens) && prior.typicalTokens > 0;
+    putRecord(ROUTE_USAGE, key, { selection: job.selection, operation: job.reason === 'evaluation' ? 'evaluation' : 'review',
+      typicalTokens: known ? Math.round(prior.typicalTokens * 0.7 + tokens * 0.3) : tokens,
+      samples: Math.min((Number.isSafeInteger(prior?.samples) ? prior.samples : 0) + 1, 1000000), lastTokens: tokens, updatedAt: now() });
+  } catch { /* The next measured operation recalibrates. */ }
+}
+// Three different amounts, which must not be collapsed into one number.
+//  - ceiling: where the backend stops itself. It is the job's whole remaining
+//    budget and never depends on what is left of the day.
+//  - needed: what the day must still hold before the attempt is sent, i.e. the
+//    expected cost of one operation: measured on this route (plus a margin)
+//    when available, otherwise half the job's budget.
+//  - reserved: what the attempt holds from the daily budget and is charged in
+//    full when its outcome is unknown: the ceiling, or what is left of the day
+//    when that is less.
+// Using the day's remainder as the ceiling dispatched reviews that could only
+// be cut off after they had been paid for (copa: a 9141-token ceiling against
+// reviews that measure 14–26 K). A job whose own ceiling is below what the
+// route measurably costs cannot finish either, so it stops before any request.
+function reviewAllowance(job, usage = learningUsage()) {
+  const ceiling = job.budget.tokenBudget - (job.totalTokensUsed || 0), remainingMs = job.budget.runtimeSeconds * 1000 - (job.timeUsedMs || 0);
+  const { typical, fresh } = routeUsage(job), exhausted = ceiling < 1000 || remainingMs <= 0 || fresh && typical > ceiling;
+  const needed = exhausted ? 0 : Math.max(1000, Math.min(ceiling, typical ? Math.ceil(typical * 1.25) : Math.ceil(ceiling / 2)));
+  const affordable = !exhausted && usage.remainingTokens >= needed;
+  return { ceiling, remainingMs, typical, exhausted, needed, affordable, reserved: affordable ? Math.min(ceiling, usage.remainingTokens) : 0 };
+}
 function reserveUsage(previous, db) {
-  const day = now().slice(0, 10), usage = learningUsage(day);
-  const available = Math.min(usage.remainingTokens, previous.budget.tokenBudget - (previous.totalTokensUsed || 0));
-  const remainingMs = previous.budget.runtimeSeconds * 1000 - (previous.timeUsedMs || 0);
-  if (available < 1000 || remainingMs <= 0) {
-    const exhaustedJob = previous.budget.tokenBudget - (previous.totalTokensUsed || 0) < 1000 || remainingMs <= 0;
-    const stopped = { ...previous, state: exhaustedJob ? 'budget_limited' : 'paused', reasonPaused: exhaustedJob ? null : 'daily_budget',
-      error: exhaustedJob ? 'LEARNING_BUDGET' : null, revision: previous.revision + 1, updatedAt: now() };
+  const day = now().slice(0, 10), usage = learningUsage(day), allowance = reviewAllowance(previous, usage);
+  if (!allowance.affordable) {
+    // An exhausted job is finished. A short day is only a deferral: the job was
+    // never dispatched and returns when the day can fund it (processLearningReviews).
+    const stopped = { ...previous, state: allowance.exhausted ? 'budget_limited' : 'paused', reasonPaused: allowance.exhausted ? null : 'daily_budget',
+      error: allowance.exhausted ? 'LEARNING_BUDGET' : null, ...(allowance.typical ? { expectedTokens: allowance.typical } : {}),
+      revision: previous.revision + 1, updatedAt: now() };
     putRecord(kind, previous.id, stopped, db); return { stopped };
   }
   const reservationId = randomUUID();
-  putRecord('core.learning.reservation', reservationId, { id: reservationId, jobId: previous.id, day, tokens: available, state: 'reserved', createdAt: now() }, db);
-  putRecord('core.learning.usage', day, { day, tokensUsed: usage.tokensUsed, reservedTokens: usage.reservedTokens + available }, db);
-  return { reservationId, reservedTokens: available, usageDate: day, usageSettled: false,
-    attemptBudget: { tokenBudget: available, runtimeSeconds: remainingMs / 1000 } };
+  putRecord('core.learning.reservation', reservationId, { id: reservationId, jobId: previous.id, day, tokens: allowance.reserved, state: 'reserved', createdAt: now() }, db);
+  putRecord('core.learning.usage', day, { day, tokensUsed: usage.tokensUsed, reservedTokens: usage.reservedTokens + allowance.reserved }, db);
+  return { reservationId, reservedTokens: allowance.reserved, usageDate: day, usageSettled: false,
+    attemptBudget: { tokenBudget: allowance.ceiling, runtimeSeconds: allowance.remainingMs / 1000 } };
 }
 function settleUsage(job, tokens) {
   if (!job.reservationId) return;
@@ -571,6 +769,11 @@ export async function executeLearningOperation(id, { session, signal, runReview 
       try { output = await pending; }
       catch (failure) {
         if (backendStartupFailure(failure) && pendingReviews.size === 1) unknownUsage = false;
+        // A stop at the token ceiling carries the usage that triggered it, so
+        // the request is settled at its measured cost rather than as unknown.
+        else if (failure?.code === 'LEARNING_BUDGET' && failure.usageAvailable === true && Number.isSafeInteger(failure.tokens) && failure.tokens >= 0 && pendingReviews.size === 1) {
+          measuredTokens += failure.tokens; unknownUsage = false;
+        }
         throw failure;
       } finally { pendingReviews.delete(pending); }
       if (output.usageAvailable === false || !Number.isSafeInteger(output.tokens) || output.tokens < 0) throw error('LEARNING_BUDGET', 'Learning usage was not reported.');
@@ -585,9 +788,10 @@ export async function executeLearningOperation(id, { session, signal, runReview 
     if (current?.state !== 'running' || current.lease !== job.lease || !runnable(job, { dispatched }) || !canRun()) throw error('LEARNING_PAUSED', 'Learning was preempted.');
     if (!Number.isSafeInteger(output.tokens) || output.tokens < 0 || output.tokens > job.attemptBudget.tokenBudget) throw error('LEARNING_BUDGET', 'Learning token budget reached or unavailable.');
     const result = commit(output, { job, source });
-    settleUsage(job, measuredTokens);
+    settleUsage(job, measuredTokens); observeLearningUsage(job, measuredTokens);
     const latest = getRecord(kind, id);
-    const completed = { ...latest, state: 'completed', result, tokensUsed: measuredTokens, completedAt: now(), updatedAt: now(), revision: latest.revision + 1 };
+    const completed = { ...latest, state: 'completed', result, tokensUsed: measuredTokens, completedAt: now(), updatedAt: now(), revision: latest.revision + 1,
+      ...(output.outputDiagnostics ? { outputDiagnostics: output.outputDiagnostics } : {}) };
     delete completed.runner; delete completed.lease;
     const message = job.reason === 'evaluation' ? 'Offline skill evaluation completed. Inspect its recorded results before activation.'
       : result?.noChange ? 'Learning review completed; no new reusable change was needed.'
@@ -597,6 +801,8 @@ export async function executeLearningOperation(id, { session, signal, runReview 
     return publicJob(completed);
   } catch (failure) {
     settleUsage(job, unknownUsage ? undefined : measuredTokens);
+    // A rejected or over-budget review still cost what it measured.
+    if (!unknownUsage) observeLearningUsage(job, measuredTokens);
     const current = getRecord(kind, id);
     if (current?.state === 'running' && current.lease === job.lease) {
       const code = ['LEARNING_BUDGET', 'LEARNING_TIMEOUT', 'LEARNING_PAUSED', 'LEARNING_SCOPE', 'INVALID_LEARNING_OUTPUT'].includes(failure?.code) ? failure.code : 'LEARNING_REVIEW_FAILED';
@@ -608,7 +814,9 @@ export async function executeLearningOperation(id, { session, signal, runReview 
         putRecord('core.learning.route-health', key, { selection: job.selection, consecutiveFailures: failures, failureKind,
           nextReviewAfter: new Date(Date.now() + Math.min(3600, 60 * 2 ** Math.min(failures,6)) * 1000).toISOString(), lastFailedAt: now() });
       }
-      const stopped = { ...current, state, error: code, failureKind, requestOutcome: unknownUsage ? 'uncertain' : 'known', ...(backendFailure ? { backendFailure } : {}), reasonPaused: state === 'paused' ? code : null, updatedAt: now(), revision: current.revision + 1 };
+      // Which validation clause rejected the output: fixed names and counts only.
+      const outputDiagnostics = code === 'INVALID_LEARNING_OUTPUT' && failure.outputDiagnostics ? { outputDiagnostics: failure.outputDiagnostics } : {};
+      const stopped = { ...current, state, error: code, failureKind, requestOutcome: unknownUsage ? 'uncertain' : 'known', ...outputDiagnostics, ...(backendFailure ? { backendFailure } : {}), reasonPaused: state === 'paused' ? code : null, updatedAt: now(), revision: current.revision + 1 };
       delete stopped.runner; delete stopped.lease; putRecord(kind, id, stopped);
       appendEvent(job.sessionId, 'learning.' + state, { id, error: code, ...(backendFailure ? { backendFailure } : {}) });
     }
@@ -637,13 +845,14 @@ export async function runLearningJob(id, options = {}) {
         if (cached.sourcesHash !== job.sourcesHash || cached.sourcesHash !== digest(cached.material) || cached.hash !== digest(cached.parsed)) throw error('LEARNING_SCOPE', 'The inspected learning result changed before publication.');
         const original = { ...context, material: cached.material, sourcesHash: cached.sourcesHash,
           allowedEvidence: new Set(cached.material.filter(item => item.type === 'artifact').map(item => item.sourceId)) };
-        return { tokens: 0, context: original, parsed: parseReview(JSON.stringify(cached.parsed), original) };
+        return { tokens: 0, context: original, parsed: parseReview(JSON.stringify(cached.parsed), original).parsed };
       }
       const live = getRecord(kind, job.id);
       putRecord(kind, job.id, { ...live, sourceRefs: context.material.map(item => ({ id: item.sourceId, type: item.type, sha256: digest(item) })), sourcesHash: context.sourcesHash });
       const output = await runReview({ session: source, prompt, budget: job.budget, signal, jobId: job.id });
       if (Buffer.byteLength(output.text || '') > 32768) throw error('LEARNING_BUDGET', 'Learning output limit reached.');
-      return { ...output, context, parsed: parseReview(output.text || '', context) };
+      const reviewed = parseReview(output.text || '', context);
+      return { ...output, context, parsed: reviewed.parsed, outputDiagnostics: reviewed.diagnostics };
     },
     commit: (output, { job, source }) => {
       // The parsed proposal is immutable and credential-checked. Receipts for
@@ -708,15 +917,30 @@ function discoveryPage(limit = 128) {
 }
 export async function processLearningReviews({ limit = 1, canRun = () => true, runReview } = {}) {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 4) throw error('INVALID_LEARNING', 'Invalid learning concurrency.');
-  // Queue capacity is a scheduler deferral, not a user's stop. Reconsider a
-  // bounded page only when the original immutable packet was never dispatched.
+  // Queue capacity and the daily budget are scheduler deferrals, not a user's
+  // stop. Reconsider a bounded page of each only when the original immutable
+  // packet was never dispatched. A budget deferral returns once the day can
+  // fund it (a new UTC day or a raised budget); it used to stay paused until an
+  // explicit resume, so every review deferred by the budget was silently lost.
+  // An unaffordable job is left untouched, so polling it writes nothing.
   if (!operatorStopped() && learningSettings().enabled) {
-    const waiting = database().prepare("SELECT data FROM records WHERE kind=? AND json_extract(data,'$.state')='paused' AND json_extract(data,'$.reasonPaused')='queue_limit' ORDER BY updated_at,id LIMIT 32").all(kind);
-    for (const row of waiting) {
-      const job = JSON.parse(row.data), parent = loadSession(job.sessionId);
-      if (!job.packetId || job.reviewStarted || job.dispatchedAt || job.reservationId || !parent || ['paused', 'cancelled'].includes(parent.executionState) || sourceStopRequested(parent.id)) continue;
-      const count = database().prepare("SELECT count(*) AS total FROM records WHERE kind=? AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.state') IN ('queued','running')").get(kind, job.projectId).total;
-      if (count < learningSettings().maxPendingPerProject) putRecord(kind, job.id, { ...job, state: 'queued', reasonPaused: null, scheduleReason: null, revision: job.revision + 1, updatedAt: now() });
+    let usage;
+    for (const reason of ['queue_limit', 'daily_budget']) {
+      const waiting = database().prepare("SELECT data FROM records WHERE kind=? AND json_extract(data,'$.state')='paused' AND json_extract(data,'$.reasonPaused')=? ORDER BY updated_at,id LIMIT 32").all(kind, reason);
+      for (const row of waiting) {
+        const job = JSON.parse(row.data), parent = loadSession(job.sessionId);
+        if (!job.packetId || job.reviewStarted || job.dispatchedAt || job.reservationId || !parent || ['paused', 'cancelled'].includes(parent.executionState) || sourceStopRequested(parent.id)) continue;
+        if (reason === 'daily_budget') {
+          // A record without a usable budget cannot be evaluated; one malformed
+          // job must not stop the pump for every other review.
+          if (!Number.isSafeInteger(job.budget?.tokenBudget) || !Number.isFinite(job.budget?.runtimeSeconds)) continue;
+          // An exhausted job is requeued too: dispatch then records it as budget-limited.
+          const allowance = reviewAllowance(job, usage ||= learningUsage());
+          if (!allowance.exhausted && !allowance.affordable) continue;
+        }
+        const count = database().prepare("SELECT count(*) AS total FROM records WHERE kind=? AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.state') IN ('queued','running')").get(kind, job.projectId).total;
+        if (count < learningSettings().maxPendingPerProject) putRecord(kind, job.id, { ...job, state: 'queued', reasonPaused: null, scheduleReason: null, revision: job.revision + 1, updatedAt: now() });
+      }
     }
   }
   const page = discoveryPage();

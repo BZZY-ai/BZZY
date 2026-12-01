@@ -78,7 +78,8 @@ function queue(receipt, state, phase, selected, policy) {
 function completedEvaluation(jobId, phase, selected) {
   const job = getRecord('core.learning.job', jobId);
   if (!job) fail('evaluation-job-unavailable');
-  if (['queued', 'running'].includes(job.state) || job.state === 'paused' && ['queue_limit', 'host_stopped', 'shutdown'].includes(job.reasonPaused) && !job.reviewStarted && !job.dispatchedAt) return null;
+  // A daily-budget deferral is also undispatched work that the learning pump resumes by itself.
+  if (['queued', 'running'].includes(job.state) || job.state === 'paused' && ['queue_limit', 'daily_budget', 'host_stopped', 'shutdown'].includes(job.reasonPaused) && !job.reviewStarted && !job.dispatchedAt) return null;
   if (job.state !== 'completed') fail('evaluation-requires-review');
   const evaluation = getRecord('core.learning.evaluation', job.result?.evaluationId || '');
   const fixture = phase === 'semantic' ? selected.semantic : selected.continuation;

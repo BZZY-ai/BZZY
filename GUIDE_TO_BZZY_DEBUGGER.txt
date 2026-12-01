@@ -493,6 +493,13 @@ For a suspected lost requirement:
   6. Check source integrity/freshness and whether the node was ready when needed.
   7. Inspect compactor state, configuration/auth waits, budget reservations,
      scheduling priority, failure, pause and recovery.
+     A paid job keeps three separate amounts: attemptBudget.tokenBudget is the
+     backend ceiling (the job's remaining budget), reservedTokens is what the
+     attempt held from the daily budget, and estimatedTokens is the host's
+     dispatch estimate. A ceiling equal to the reservation and below the job
+     budget identifies a build that interrupted its own summaries. With
+     usage.conservative=true the outcome was unknown and the reservation was
+     charged; a measured stop at the ceiling is budget_limited with real usage.
   8. Inspect diagnostic.prompt to see the memory map BZZY actually prepared.
   9. Inspect read_session_memory / expand_session_memory attempts and results.
      New tool diagnostics can retain contextResult, resultBytes and the original
@@ -562,6 +569,16 @@ Inspect core.learning.* records, related review sessions, usage reservations and
 the job's source IDs/hashes. Compare material, output and resulting skill. Verify
 that private case detail was not promoted into global behavior, and that source
 provenance was retained.
+
+A review is validated one proposal at a time. Its job keeps outputDiagnostics:
+the envelope form (json, fenced, extracted or invalid), proposals received and
+accepted per kind, the count of each rejected clause, and citations removed or
+resolved. These are fixed names and counts, never model text; a rejected output
+itself is not retained. clause names why a whole review failed (json, shape,
+no_valid_proposal). attemptBudget.tokenBudget is the backend ceiling and
+reservedTokens the daily hold. paused/daily_budget is a deferral that resumes by
+itself when the day can fund the review; budget_limited with expectedTokens
+means the job budget was below the route's measured cost.
 
 New automatic project skills and corrections stage by default. The revisioned
 owner policy can choose newSkills auto/stage/off and updates stage/off. A reviewed

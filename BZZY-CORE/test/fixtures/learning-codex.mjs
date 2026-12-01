@@ -16,8 +16,10 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     continue;
   }
   if (request.id === 900 && !request.method) {
-    notify('item/agentMessage/delta', { itemId: 'review', delta: '{"lessons":[],"skills":[],"profiles":[]}' });
-    notify('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: 75 } } });
+    // Optional overrides let a test report the usage of a real request, which is
+    // far above what the host estimates from its own prompt bytes.
+    notify('item/agentMessage/delta', { itemId: 'review', delta: process.env.BZZY_TEST_LEARNING_OUTPUT || '{"lessons":[],"skills":[],"profiles":[]}' });
+    notify('thread/tokenUsage/updated', { tokenUsage: { total: { totalTokens: Number(process.env.BZZY_TEST_LEARNING_USAGE) || 75 } } });
     notify('turn/completed', { turn: { id: 'learning-turn', status: 'completed' } }); continue;
   }
   let result = {};

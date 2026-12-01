@@ -142,6 +142,27 @@ recovered. Review
 usage counts toward its own bounded ledger. Compatible backend usage reporting
 is required; unsupported isolation or missing usage fails closed. Timeouts,
 token/usage limits, rejected output and backend failures are recorded separately.
+
+A review carries three separate amounts. Its **ceiling**, where the backend
+stops itself, is the job's whole remaining budget and never the remainder of the
+day. What the day must still hold before the review is sent is the **expected
+cost of one review**: measured on the pinned route when available
+(`core.learning.route-usage`, with a 25% margin), otherwise half the job budget.
+Its **reservation**, charged in full when the outcome is unknown, is the ceiling
+or what is left of the day when that is less. Using the day's remainder as the
+ceiling dispatched reviews that could only be cut off after they had been paid
+for; a reported overage is charged instead.
+
+A day that cannot fund the expected cost defers the review (`paused`,
+`daily_budget`) without any model request. This deferral is a scheduler
+decision, not a stop: the review returns by itself once the day can fund it (a
+new UTC day or a raised budget), provided it was never dispatched and its source
+is not paused or cancelled, and later automatic triggers for the same scope join
+it instead of queueing another job. A job whose own budget is below what its
+route measurably costs within the last day ends `budget_limited` before any
+request (`expectedTokens` records the measurement); an older measurement lets
+one attempt run and re-measure. A review that reaches its ceiling is settled at
+its reported usage, not as an uncertain request.
 Failed reviews back off fresh automatic jobs using the same pinned model route
 for two minutes initially, increasing to at most one hour on consecutive failures.
 A fresh explicit review or evaluation can bypass this scheduler delay; owner
@@ -195,7 +216,22 @@ unchanged.
 The review may return attributed local hypotheses/failed approaches, proposed
 resolutions, reusable project procedures, exact-base skill corrections and
 pending profile changes. It may also return no change. Core validates the
-bounded output. New skills and corrections stage by default; the owner can
+bounded output one proposal at a time. What may be stored is fixed: a lesson is
+only a hypothesis, failed approach or decision and is always saved as a
+hypothesis; every stored source and evidence ID is a record inspected in that
+review's packet; and nothing the credential sanitizer would alter is kept. A
+proposal that fails a clause is dropped, never rewritten, and the other
+proposals in the same response are kept. Fields outside the schema and
+citations that were not inspected are removed; an identifier nested inside one
+inspected record resolves to that record; a proposal left without an inspected
+source is dropped; proposals beyond the limits (four lessons, two skills, two
+profiles, four resolutions, two skill updates) are dropped. A Markdown fence or
+a sentence around the JSON object is tolerated. The review fails as rejected
+output only when it is not a JSON object or no proposal survives. Each job keeps
+an `outputDiagnostics` receipt of the envelope, the proposals received and
+accepted per kind, and the count of each rejected clause. It contains fixed
+names and counts, never model text.
+New skills and corrections stage by default; the owner can
 choose `newSkills: auto|stage|off` and `updates: auto|stage|off`. Automatic
 updates require pinned approved semantic and continuation fixture datasets,
 independent measured improvement, no regressions and the unchanged enabled base.
