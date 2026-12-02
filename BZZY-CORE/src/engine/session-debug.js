@@ -8,6 +8,7 @@ import { projectIdentityForSession } from './project-identity.js';
 import { diagnosticDefinition } from './session-diagnostics.js';
 import { diagnosticFields as pick, diagnosticRedactor } from './diagnostic-redaction.js';
 import { privateWorkspacePath } from './private-paths.js';
+import { DebugObservations, debugNativeToolTypes } from './debug-observations.js';
 
 const sessionFields = ['id', 'alias', 'provider', 'backend', 'model', 'resolvedModel', 'selectedEffort', 'mode', 'role', 'purpose',
   'parentSessionId', 'assignmentId', 'createdAt', 'updatedAt', 'turns', 'executionState', 'goal', 'contract', 'policy', 'strictPolicy',
@@ -38,11 +39,12 @@ const eventFields = [...recordFields, 'text', 'message', 'error', 'code', 'name'
   'executionId', 'requestId', 'agent', 'agentNamespace', 'childSessionId', 'turnId', 'itemId', 'previousProvider', 'previousModel', 'appliesTo',
   'contextResult', 'resultSourceSha256', 'resultBytes', 'contextEfficiency', 'refresh', 'metrics', 'epoch', 'phase', 'legacy', 'receiptRef', 'metricMeaning',
   'contextBudget', 'readiness', 'inputEstimate', 'budgetState', 'catalog', 'catalogReadiness', 'complete', 'omitted', 'total', 'revision',
-  'method', 'url', 'backendState', 'localRequestObserved', 'tool', 'sourceSessionId', 'sourceGoalRevision', 'sourceRevision', 'acceptance', 'usage', 'mailbox'];
+  'method', 'url', 'backendState', 'localRequestObserved', 'tool', 'sourceSessionId', 'sourceGoalRevision', 'sourceRevision', 'acceptance', 'usage', 'mailbox',
+  'programScopeRequired', 'accessConstraint', 'backoffUntil', 'coverageDisposition', 'origin', 'until'];
 const knownEvents = new Set(['message.user', 'text', 'tool', 'coordination.tool', 'core.usage', 'skill.loaded', 'lifecycle', 'goal',
   'goal.completed', 'goal.paused', 'goal.cancelled', 'goal.stalled', 'summary', 'error', 'info', 'question', 'question.answered',
   'question.expired', 'input.required', 'activity', 'checkpoint', 'issue', 'memory', 'assessment', 'acceptance', 'artifact',
-  'network.backend', 'network.request', 'network.response', 'usage.updated', 'delegation.usage', 'model.resolved', 'model.changed', 'provider.changed',
+  'network.backend', 'network.request', 'network.response', 'network.backoff', 'usage.updated', 'delegation.usage', 'model.resolved', 'model.changed', 'provider.changed',
   'control.observed', 'control.failed', 'debate.result', 'diagnostic.run', 'diagnostic.run.finished', 'diagnostic.catalog', 'diagnostic.tool', 'diagnostic.backend', 'diagnostic.prompt']);
 const extraEvent = /^(?:assignment|peer|debate|workflow|session\.memory|conversation|execution|diagnostic|learning|skill|snapshot)\.|^(?:message\.finalized|work\.observed)$/;
 const fail = message => { throw Object.assign(new Error(message), { code: 'SESSION_DEBUG' }); };
@@ -69,7 +71,7 @@ function backendEvent(data) {
   if (data.method === 'thread/compacted') return { type: 'context.compacted', data: {} };
   if (!['item/started', 'item/completed'].includes(data.method) || !item) return null;
   const phase = data.method === 'item/started' ? 'started' : 'completed';
-  if (!['commandExecution', 'mcpToolCall', 'dynamicToolCall', 'fileChange', 'webSearch'].includes(item.type)) return null;
+  if (!debugNativeToolTypes.has(item.type)) return null;
   const value = { id: item.id, nativeType: item.type, ...pick(item, ['status', 'exitCode', 'durationMs']) };
   if (item.type === 'commandExecution') {
     value.name = 'shell'; value.command = item.command;
@@ -84,7 +86,9 @@ function backendEvent(data) {
   } else if (item.type === 'fileChange') {
     value.name = 'edit'; value.changes = (item.changes || []).map(change => sensitiveOperation(change.path)
       ? { path: '[omitted: private path]', diff: '[omitted: private operation]' } : pick(change, ['path', 'kind', 'diff']));
-  } else { value.name = 'web'; value.action = item.action; value.query = item.query; }
+  } else if (item.type === 'imageView') value.name = 'view_image';
+  else if (item.type === 'sleep') value.name = 'sleep';
+  else { value.name = 'web'; value.action = item.action; value.query = item.query; }
   return { type: `tool.${phase}`, data: value };
 }
 
@@ -219,6 +223,7 @@ export function exportSessionDebug(sessionId, { cwd, output, at = new Date() } =
       section('Recorded timeline');
       const pending = new Map(), runCatalogs = new Set(), recordedRuns = new Set(), catalogExpectedRuns = new Set(), nativeGoalResumes = new Set();
       let historyBeforeRunCatalog = false;
+      const observations = new DebugObservations();
       const toolOutcomes = {}, observedBackendStages = {}, observedPromptStages = {};
       let completedCoreTools = 0;
       const emitEvent = event => { entry('event', event); exportedEvents++; };
@@ -226,6 +231,7 @@ export function exportSessionDebug(sessionId, { cwd, output, at = new Date() } =
       for (const row of db.prepare('SELECT seq,session_id AS sessionId,type,data,created_at AS createdAt FROM events WHERE session_id IN (SELECT value FROM json_each(?)) AND seq<=? ORDER BY seq').iterate(ids, cutoff)) {
         eventCounts[row.type] = (eventCounts[row.type] || 0) + 1;
         const data = JSON.parse(row.data), source = { sessionId: row.sessionId, seq: row.seq, createdAt: row.createdAt, sourceType: row.type };
+        observations.observe(row, data);
         const owner = relatives.find(session => session.id === row.sessionId);
         if (row.type === 'core.usage' && data.kind === 'skill') addSkill(data.skillId, data.skillVersion, owner, 'recorded-model-load');
         if (row.type === 'skill.loaded') addSkill(data.skillId, data.version, owner, 'recorded-resource-read');
@@ -337,6 +343,7 @@ export function exportSessionDebug(sessionId, { cwd, output, at = new Date() } =
       section('Export summary');
       if (stats.shortenedValues) gaps.add('diagnostic_field_limits');
       entry('summary', { complete: true, sessionId, cutoffSeq: cutoff, savedEvents: bounds.count, exportedEvents, sourceEventCounts: eventCounts,
+        observations: observations.summary(),
         skippedEventCounts: skipped, currentSkills, currentAgents, skillVersions: refs.size, agentVersions: agentRefs.size, resourceChunks: resources,
         bzzyPipeline: { recordedRunCatalogs: recordedRuns.size, preparedSkillCatalogRuns: runCatalogs.size, backendStages: observedBackendStages, promptStages: observedPromptStages, toolOutcomes,
           interpretation: 'These are observed BZZY pipeline stages. An unattempted specialist path is untested, not a pass or failure.' },

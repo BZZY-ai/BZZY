@@ -9,8 +9,14 @@ export function recordActivity(session, input, ui, { provenance = 'agent-reporte
   if (!['planned', 'running', 'completed', 'blocked', 'inconclusive'].includes(input.status || 'running')) throw new Error('Invalid activity status.');
   const evidence = input.evidence || [];
   if (!Array.isArray(evidence) || evidence.some(ref => getRecord('artifact', ref)?.sessionId !== session.id)) throw new Error('Activity evidence must belong to this session.');
+  if (input.coverageDisposition !== undefined && (input.coverageDisposition !== 'assessed' || provenance !== 'agent-reported' ||
+      input.status !== 'completed' || !input.details.trim() || typeof input.target !== 'string' || !input.target.trim() ||
+      typeof input.observation !== 'string' || !input.observation.trim() || !evidence.length)) {
+    throw new Error('Assessed coverage requires an explicitly completed check, its target, a description, an observation and recorded evidence from this session.');
+  }
   const record = { id, sessionId: session.id, agent: session.agentNamespace || session.provider, summary: input.summary, details: input.details,
-    category: input.category || 'assessment', target: input.target || null, status: input.status || 'running', evidence,
+    category: input.category || previous?.category || 'assessment', target: input.target || null, status: input.status || 'running', evidence,
+    ...(input.coverageDisposition ? { coverageDisposition: input.coverageDisposition } : {}),
     observation: input.observation || '', inference: input.inference || '', nextCheck: input.nextCheck || '', issueId: input.issueId || null,
     provenance, source, toolCallId, executionActive: (input.status || 'running') === 'running', createdAt: previous?.createdAt || now(), updatedAt: now() };
   putRecord('activity', id, record);

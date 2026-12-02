@@ -16,6 +16,14 @@ When a blocker appears, revisit Core's available skills, specialist agents, appr
 
 Before choosing hypotheses, check `./findings/` in the current working directory if present. Earlier reported vulnerabilities can supply leads, affected components and duplicate or regression context. Treat them as historical evidence: recheck scope and reproduce the current behavior before claiming a new or recurring vulnerability. Preserve the existing reports.
 
+### Browser observations and access limits
+
+Give a short, redacted text observation by default. If a visual is needed, save a sanitized screenshot in the permitted workspace, call `record_evidence`, and attach the returned ID to the observation in `activity.evidence`. Record the specific check and observed result. Keep private account data out of text and images.
+
+Stop requests to the affected origin on HTTP 429 or an explicit challenge. Respect Retry-After and Core's reported pause, including across tools and workers. A generic 403 or a Ray ID alone leaves the cause undetermined. Record passive loads as observations. Use `coverageDisposition: "assessed"` only for an intentional completed check with its target, description, observation and evidence. It applies to that check.
+
+To measure browser time, open an `activity` with status `running` and category `browser-setup`, `browser-recovery` or `browser-navigation`. Close that activity ID when the phase ends. Leave mixed or unknown intervals unattributed.
+
 ### Specialist routing
 
 The version 2 JSON definition shipped with this pack adds a host-enforced routing contract. Only the coordinator uses these routing tools; isolated workers return `finish_assignment` and never declare or close parent work units. Before each eligible class investigation, the coordinator calls `declare_work_unit` with a stable requestId, one concrete hypothesis and a classId from that contract. Its response pins the exact currently enabled specialist and any required skills. Read the admitted specialist with `read_subagent`, pass the returned `workUnitId` to `spawn_subagent`, and retain that assignment for focused follow-ups. After collecting and reviewing decisive evidence, call `close_work_unit` with the matching assignmentId, evidence and disposition. A generic Delegate assignment does not satisfy a specialist requirement. The permitted `blocked`, `not_applicable` and `policy_excluded` dispositions require a factual rationale; they preserve coverage limits and are not findings. Unknown classes must be handled honestly under the owner's scope rather than relabeled to bypass routing. Core checks declared work-unit consultations at completion; it cannot infer every investigation hidden inside arbitrary native shell commands.

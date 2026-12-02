@@ -68,7 +68,7 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
     options = { ...options, agentScope, yolo: false, scopedAutonomy: false, captureNetwork: false };
   } else options = { ...options, agentScope: null };
   const policy = effectivePolicy(session, options);
-  preflightGoalScope(session, { policy, strictPolicy: Boolean(options.strictPolicy || options.readOnly || session.strictPolicy), yolo: options.yolo === true || session.yolo === true });
+  const scopeAdmission = preflightGoalScope(session, { policy, strictPolicy: Boolean(options.strictPolicy || options.readOnly || session.strictPolicy), yolo: options.yolo === true || session.yolo === true });
   const unlock = lockSession(session), started = Date.now(), indicator = ui.executionIndicator?.(options.pet !== false && !ui.persistsEvents) || { start() {}, stop() {} }, abort = new AbortController();
   let engine, host, traffic, stopping, killTimer, fullText = '', heartbeat, historyMaintenance, controls, processing = false, failedThisTurn = false, preRequestUsageFailure = false, handoffRequested = false, forcedStopUsageUncertain = false;
   options = { ...options, goalMode: goal, policy, strictPolicy: Boolean(options.strictPolicy || options.readOnly || session.strictPolicy) }; session.policy = policy; session.captureNetwork = Boolean(options.captureNetwork);
@@ -109,7 +109,7 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
     }
     beginRunUsage(session, run, { tokenBudget: goal ? session.goal.tokenBudget : options.tokenBudget });
     options.activityReporter = new ActivityReporter(session, recorded, goal ? session.goal.objective : prompt);
-    host = await new ToolHost(session, recorded, { goalMode: goal, agentScope, runId: run.id, signal: abort.signal, prompt, tokenBudget: options.tokenBudget,
+    host = await new ToolHost(session, recorded, { goalMode: goal, agentScope, programScopeRequired: Boolean(scopeAdmission), runId: run.id, signal: abort.signal, prompt, tokenBudget: options.tokenBudget,
       onInvestigationBlocked: blocker => {
         if (!goal || !session.goal) return;
         session.goal.investigationBlocker = blocker;
@@ -125,7 +125,7 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
         }
       } }).open(); options.toolHost = host; host.activityReporter = options.activityReporter;
     if (options.captureNetwork) {
-      traffic = new TrafficRecorder(session, provider, recorded);
+      traffic = new TrafficRecorder(session, provider, recorded, { respectBackoff: goal });
       try { await traffic.open(); options.networkEnv = traffic.env; }
       catch {
         await traffic.close(); traffic = null;

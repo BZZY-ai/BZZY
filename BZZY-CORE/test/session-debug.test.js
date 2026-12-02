@@ -36,6 +36,25 @@ test.afterEach(() => {
 });
 const parseReport = file => fs.readFileSync(file, 'utf8').split('\n').filter(line => line.startsWith('{')).map(JSON.parse);
 const snapshot = () => Object.fromEntries(['records', 'events', 'requests'].map(table => [table, database().prepare(`SELECT * FROM ${table} ORDER BY 1,2`).all()]));
+
+test('a documented check links session-owned PNG evidence and exports a redacted observation', async () => {
+  const context = beginRun(), host = await new ToolHost(parent, new RunnerUI(parent.id), context).open();
+  try {
+    const input = { summary: 'Checked the visual fixture', details: 'Inspected the saved example.', target: 'local fixture',
+      observation: 'The title is visible. password=fixture-private-value', status: 'completed', coverageDisposition: 'assessed' };
+    await assert.rejects(host.call('activity', input), /recorded evidence/);
+    const bytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1kAAAAASUVORK5CYII=', 'base64');
+    fs.writeFileSync(path.join(parent.cwd, 'view.png'), bytes);
+    const image = await host.call('record_evidence', { path: 'view.png', label: 'Visual observation' });
+    assert.equal(image.mediaType, 'image/png'); assert.equal(image.sourceSha256, image.sha256);
+    await assert.rejects(host.call('activity', { ...input, evidence: [randomUUID()] }), /belong to this session/);
+    const activity = await host.call('activity', { ...input, evidence: [image.id] });
+    assert.deepEqual(activity.evidence, [image.id]); assert.doesNotMatch(activity.observation, /fixture-private-value/);
+    const report = parseReport(exportSessionDebug(parent.id, { cwd: directory }).outputPath);
+    assert.equal(report.find(row => row.kind === 'summary').observations.documentedAssessments, 1);
+    assert.ok(report.some(row => row.data?.resource?.id === image.id && row.data.resource.sha256 === image.sha256));
+  } finally { await host.close(); }
+});
 const skill = (name = 'review-fixture', instructions = 'Follow the complete review fixture method.') => {
   let row = createSkill({ name, description: 'Review local recorded evidence.', instructions }, { scope: 'global' });
   return setSkillEnabled(row.name, true, row.revision, { scope: 'global' });

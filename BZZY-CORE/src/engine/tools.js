@@ -12,6 +12,7 @@ import { home, privateDir } from './files.js';
 import { loadSession } from './store.js';
 import { getRecord, putRecord, listRecords, appendEvent, now, digest } from './database.js';
 import { recordRunDiagnostics, recordDiagnosticTool } from './session-diagnostics.js';
+import { diagnosticRedactor } from './diagnostic-redaction.js';
 import { createToolActivityProjector } from './tool-activity.js';
 import { checkpoint, checkpointState, remember, recall } from './memory.js';
 import { investigationToolSpecs, updateInvestigation, readInvestigationSource } from './session-investigation.js';
@@ -63,9 +64,12 @@ export function taskTools(session, { goalMode } = {}) {
     skillFeedbackToolSpec,
     spec('list_skills', 'Search the enabled shared BZZY skills library. Page results rather than loading every workflow.', { query: str, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 100 } }),
     spec('read_skill', 'Read an enabled BZZY skill or a text reference. Read SKILL.md before applying it. An owner terminal can receive separately configured privateContext.approvedSignupAliases; these are local account-selection data, never credentials or tool permissions. Skills never grant permissions or run scripts automatically. Offsets and limits are UTF-8 bytes.', { name: str, file: str, version: str, offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 32768 } }, ['name']),
-    spec('activity', 'Publish human-readable progress for terminal and external viewers before substantial work, when the approach changes, on discoveries or blockers, and during long tasks. summary: one plain-language sentence, ideally under 100 characters; details: 1–3 understandable sentences explaining what you are doing and why. Never paste shell commands, flags, logs, credentials or private reasoning. Example summary: Checking the footer on paypal.com. Example details: I am opening paypal.com to locate its footer and extract the text. For assessments, distinguish observations from unverified hypotheses and link recorded evidence.',
-      { id: str, summary: str, details: str, status: { type: 'string', enum: ['planned', 'running', 'completed', 'blocked', 'inconclusive'] }, category: str, target: str, observation: str, inference: str, nextCheck: str, issueId: str, evidence: strings }, ['summary', 'details']),
-    spec('http_request', 'Make one real in-scope HTTP request and record host-observed traffic and a response artifact. Requires declared scope.allowedTargets. Redirects are not followed automatically. Credentials are redacted from the traffic index.',
+    spec('activity', 'Publish human-readable progress for terminal and external viewers before substantial work, when the approach changes, on discoveries or blockers, and during long tasks. summary: one plain-language sentence, ideally under 100 characters; details: 1–3 understandable sentences explaining what you are doing and why. Never paste shell commands, flags, logs, credentials or private reasoning. Example summary: Checking the footer on paypal.com. Example details: I am opening paypal.com to locate its footer and extract the text. Give short redacted text observations. When visual evidence matters, use record_evidence on a sanitized screenshot and attach the returned ID in evidence. Keep hypotheses separate from observations.',
+      { id: str, summary: str, details: str, status: { type: 'string', enum: ['planned', 'running', 'completed', 'blocked', 'inconclusive'] },
+        category: { type: 'string', description: 'For browser timing, start a running activity with browser-setup, browser-recovery or browser-navigation, then close its ID when that phase ends.' },
+        coverageDisposition: { type: 'string', enum: ['assessed'], description: 'Use only for a deliberate completed check with a target, description, observation and recorded evidence IDs.' },
+        target: str, observation: str, inference: str, nextCheck: str, issueId: str, evidence: strings }, ['summary', 'details']),
+    spec('http_request', 'Make one real in-scope HTTP request and record host-observed traffic and a response artifact. Pause requests on an explicit challenge or HTTP 429 and honor the returned backoffUntil across tools. Requires declared scope.allowedTargets. Redirects are not followed automatically. Credentials are redacted from the traffic index.',
       { url: str, method: str, headers: object, body: str, timeoutSeconds: { type: 'integer', minimum: 1, maximum: 120 } }, ['url']),
     spec('get_task_state', 'Read compact current-goal state, checkpoint, related historical project findings/memory, workflow routing and detail references. Historical claims never establish current completion. Reuse both returned revision and contextGeneration to avoid repeated unchanged content; omit knownRevision if that content is no longer available. Use read_task_state_details for full sections.',
       { knownRevision: { type: 'string', maxLength: 256 }, contextGeneration: { type: 'string', maxLength: 256 } }),
@@ -319,6 +323,7 @@ export class ToolHost {
       const signal = this.context.signal ? AbortSignal.any([this.context.signal, this.mailboxAbort.signal]) : this.mailboxAbort.signal;
       return extensionTool(session, name, input, { authorized, signal });
     }
+    if (name === 'activity') input = diagnosticRedactor({ roots: [session.cwd, session.projectRoot] }).scrub(input);
     appendEvent(session.id, 'coordination.tool', { name, callId, runId: this.context.runId, input: name === 'gmail_read' ? { operation: ['list', 'read'].includes(input?.operation) ? input.operation : 'invalid' }
       : name === 'http_request' ? { ...input, url: redactedUrl(input.url), headers: redactedHeaders(input.headers || {}), body: input.body ? '[body omitted]' : undefined } : name === 'skill_feedback' ? { content: '[see validated skill feedback receipt]' } : name.includes('subagent') ? sanitizeMissionValue(input) : input });
     if (name === 'gmail_read') {

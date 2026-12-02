@@ -61,6 +61,16 @@ not been demonstrated to work or fail by that session.
 2. CHOOSE THE EXPORT
 ---------------------
 
+For call counts, read observations in the regular summary or full ZIP manifest.
+Each uses its own cutoff. Source event counts include lifecycle and display
+records. Use providerToolCalls for native completions and coreToolResults for
+Core receipts. The same bridged operation can appear in both. Image views do
+not measure provider image bytes. Check programScopeRuns for enforcement.
+Historical exports may omit these fields. Use actor, run and call/item ID on
+terminal events, and use explicit scope receipts. A matching line of command
+text cannot establish how often a script performed an action. Use tagged
+activity intervals for setup, recovery and navigation. Missing timing is unknown.
+
 Regular debug report:
 
   In chat: /debug

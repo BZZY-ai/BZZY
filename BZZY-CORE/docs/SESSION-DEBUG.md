@@ -10,6 +10,14 @@ returns, whether invocation admission succeeds, and what happens to a worker.
 This is diagnostic evidence, not a model benchmark or a vulnerability verdict.
 Three skill loads and zero agents alone establish neither a defect nor success.
 
+## Reading observed counts
+
+Regular report summaries and full ZIP manifests include `observations` at their respective cutoffs. `providerToolCalls` counts identifiable finished native tool items, including bridged calls and failures. `coreToolResults` counts terminal Core tool receipts independently. A bridged call can appear in both views. Counts exclude start, command-preview and display events. A native image view records a tool action; provider image delivery, screenshot creation and billing require separate evidence.
+
+`programScopeRuns` counts recorded runs with an acknowledged enforcement profile, an unscoped run preflight or historical unenrolled task-state receipt, a required profile awaiting confirmation, or unknown status. Missing historical receipts leave the mode unknown. `commandTiming` sums reported command durations, including zero. Its browser subset matches Playwright or Chromium in command inputs. `reportedBrowserIntervals` measures elapsed time between explicit agent-labelled activity transitions. Intervals may overlap. Unobserved phases have null duration.
+
+`traffic` counts recorded proxy events, explicit challenge responses, HTTP 429s and locally paused requests. A response can carry both upstream signals. During a goal, the capture proxy pauses repeat requests to the affected origin. The mediated HTTP tool also honors this pause. The terminal and its workers share the deadline across restart. Core honors a future Retry-After value and otherwise pauses for 60 seconds. It never schedules a retry. Chat proxy capture stays observational, and direct sockets are outside proxy coverage. A local pause has its own policy event. `documentedAssessments` counts explicitly completed, evidence-linked activity records. Passive traffic carries no coverage credit.
+
 ## Export an existing session
 
 From the terminal's **Metrics → Export debug**, press **E**, or use `/debug`.

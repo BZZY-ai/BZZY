@@ -36,6 +36,44 @@ function contents(file) {
 const rows = buffer => buffer.toString().trim().split('\n').filter(Boolean).map(JSON.parse);
 const state = () => ({ records: database().prepare('SELECT * FROM records ORDER BY kind,id').all(), events: database().prepare('SELECT * FROM events ORDER BY seq').all() });
 
+test('full and regular reports count native completions, scope receipts and Core outcomes at their own cutoff', async () => {
+  const emit = (type, data) => appendEvent(parent.id, type, data);
+  emit('diagnostic.run', { runId: 'old' });
+  emit('diagnostic.run', { runId: 'pending', programScopeRequired: true });
+  emit('diagnostic.run', { runId: 'scoped', programScopeRequired: true });
+  emit('diagnostic.backend', { runId: 'scoped', method: 'program-scope-profile', outcome: 'acknowledged' });
+  emit('diagnostic.run', { runId: 'legacy' });
+  const params = { item: { id: 'view', type: 'imageView', path: 'input.png' } };
+  emit('backend', { runId: 'old', method: 'item/started', params });
+  for (let i = 0; i < 2; i++) {
+    emit('backend', { runId: 'old', method: 'item/completed', params });
+    emit('diagnostic.tool', { runId: 'legacy', callId: 'tool', name: 'get_task_state', outcome: 'returned',
+      contextResult: { programScope: { state: 'legacy-unversioned', enrolled: false } } });
+  }
+  emit('backend', { runId: 'scoped', method: 'item/completed', params });
+  emit('backend', { runId: 'old', method: 'item/completed', params: { item: { id: 'cmd', type: 'commandExecution', command: 'echo chromium', durationMs: 12 } } });
+  emit('command.observed', { runId: 'old', callId: 'cmd', command: 'echo chromium', phase: 'completed', durationMs: 12 });
+  emit('network.response', { status: 200, provenance: 'proxy-observed', responseHeaders: { 'cf-ray': 'present' } });
+  emit('network.response', { status: 429, provenance: 'proxy-observed', responseHeaders: { 'cf-mitigated': 'challenge' } });
+  emit('network.error', { provenance: 'proxy-observed', message: 'tlsv1 alert certificate unknown' });
+  const activity = { sessionId: parent.id, id: 'timing', category: 'browser-setup', provenance: 'agent-reported' };
+  emit('activity', { ...activity, status: 'running' });
+  emit('activity', { ...activity, status: 'completed' });
+  const files = contents((await exportFullSessionDebug(parent.id, { cwd: directory })).outputPath);
+  const full = JSON.parse(files['manifest.json']).observations;
+  const summary = files['overview.md'].toString().split('\n').find(line => line.startsWith('{"kind":"summary",'));
+  assert.deepEqual(JSON.parse(summary).observations, full);
+  assert.deepEqual(full.providerToolCalls, { finished: 3, commands: 1, imageViews: 2 });
+  assert.equal(full.coreToolResults.taskStateReads, 1);
+  assert.deepEqual(full.programScopeRuns, { enforced: 1, unscoped: 1, requiredUnconfirmed: 1, unknown: 1 });
+  assert.equal(full.commandTiming.mentioningBrowserMs, 12);
+  assert.equal(full.reportedBrowserIntervals['browser-setup'].completedIntervals, 1);
+  assert.equal(full.reportedBrowserIntervals['browser-navigation'].elapsedMs, null);
+  assert.equal(full.traffic.challengeResponses, 1);
+  assert.equal(full.traffic.certificateUnknownEvents, 1);
+  assert.equal(full.documentedAssessments, 0);
+});
+
 test('full and compact exports retain scoped memory-delivery counters and learning failure outcomes', async () => {
   const other = createSession(getProvider('deepseek'), parent.cwd, 'offline-other', 'foreign-session'); saveSession(other);
   const counters = { totalReads: 36, notModifiedReads: 22, deliveredKnowledgeItems: 14, emptyBriefReads: 3,

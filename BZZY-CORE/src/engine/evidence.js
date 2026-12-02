@@ -20,31 +20,39 @@ export function inside(root, relative, { exists = true } = {}) {
   }
   return target;
 }
-export function fileInfo(file) {
+function evidenceBytes(file) {
   const stat = fs.statSync(file);
   if (!stat.isFile() || stat.size > 20 * 1024 * 1024) throw new Error('Evidence must be a regular file no larger than 20 MiB.');
-  return { size: stat.size, sha256: digest(fs.readFileSync(file)) };
+  const bytes = fs.readFileSync(file);
+  if (bytes.length !== stat.size) throw new Error('The evidence file changed during capture.');
+  return bytes;
 }
-export function artifact(session, text, label = 'report', mediaType = 'text/plain') {
+export function fileInfo(file) {
+  const bytes = evidenceBytes(file);
+  return { size: bytes.length, sha256: digest(bytes) };
+}
+export function artifact(session, text, label = 'report', mediaType = 'text/plain', workspaceSource) {
   const id = randomUUID(), dir = path.join(home(), 'artifacts', session.id);
   privateDir(dir);
   const file = path.join(dir, `${id}.txt`);
   fs.writeFileSync(file, text, { mode: 0o600, flag: 'wx' });
-  const result = { id, sessionId: session.id, ...(session.goal?.id ? { goalId: session.goal.id } : {}), projectRoot: session.projectRoot || session.cwd, label, path: file, mediaType, ...fileInfo(file), createdAt: now(), provenance: 'host-recorded' };
+  const result = { id, sessionId: session.id, ...(session.goal?.id ? { goalId: session.goal.id } : {}), projectRoot: session.projectRoot || session.cwd, label, path: file, mediaType, ...fileInfo(file), createdAt: now(), provenance: workspaceSource ? 'workspace-copy' : 'host-recorded' };
   if (label !== 'agent-output' && !label.startsWith('http-response:') && !['executor', 'reviewer'].includes(session.role) && session.policy?.mode !== 'read-only') {
     const namespace = session.agentNamespace ? path.join('agents', session.agentNamespace) : '';
     const projectPath = path.join(session.projectRoot || session.cwd, '.bzzy', namespace, 'evidence', `${id}.txt`);
     privateDir(path.dirname(projectPath)); fs.writeFileSync(projectPath, text, { mode: 0o600, flag: 'wx' }); result.projectPath = projectPath;
     writeJson(projectPath.replace(/\.txt$/, '.json'), { ...result, path: path.basename(projectPath), projectPath: undefined });
   }
-  putRecord('artifact', id, result); appendEvent(session.id, 'artifact', result); return result;
+  // Source revalidation uses the private workspace binding. The project copy
+  // and event carry the hash and provenance without adding that binding.
+  const stored = workspaceSource ? { ...result, source: workspaceSource, sourceWorkspace: session.cwd, sourceSha256: result.sha256 } : result;
+  putRecord('artifact', id, stored); appendEvent(session.id, 'artifact', result); return stored;
 }
 export function captureEvidence(session, relative, label) {
   assertPublicWorkspacePath(relative);
-  const file = inside(session.cwd, relative), info = fileInfo(file);
-  const item = artifact(session, fs.readFileSync(file), label || relative, 'application/octet-stream');
-  Object.assign(item, { source: relative, sourceWorkspace: session.cwd, sourceSha256: info.sha256, provenance: 'workspace-copy' });
-  putRecord('artifact', item.id, item); return item;
+  const bytes = evidenceBytes(inside(session.cwd, relative));
+  const png = bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'));
+  return artifact(session, bytes, label || relative, png ? 'image/png' : 'application/octet-stream', relative);
 }
 export function readArtifact(id, offset = 0, limit = 8192) {
   const item = getRecord('artifact', id);

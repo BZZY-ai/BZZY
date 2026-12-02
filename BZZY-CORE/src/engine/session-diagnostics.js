@@ -30,6 +30,7 @@ export function recordRunDiagnostics(session, context, tools) {
   catch { agents = { items: [], complete: false, reason: 'catalog_unavailable' }; }
   appendEvent(session.id, 'diagnostic.run', scrub({ version: 1, runId: context.runId, goalId: context.goalMode ? session.goal?.id : null,
     provider: session.provider, model: session.model, effort: session.selectedEffort || null, mode: session.mode || 'solo', role: session.role || 'coordinator',
+    ...(typeof context.programScopeRequired === 'boolean' ? { programScopeRequired: context.programScopeRequired } : {}),
     tools, policy: session.policy, limits: session.contract?.limits, skills, agents, provenance: 'available-at-run-start' }));
 }
 
@@ -51,6 +52,7 @@ export function recordDiagnosticTool(session, context, { name, callId, started, 
     const field = name === 'list_skills' ? 'skills' : 'subagents';
     data.discovery = { items: result[field].map(diagnosticDefinition), total: result.total, nextOffset: result.nextOffset };
   } else if (name === 'read_subagent') data.definition = { ...diagnosticDefinition(result), instructions: result.instructions };
+  else if (name === 'record_evidence') data.resource = pick(result, ['id', 'sha256', 'size', 'mediaType', 'provenance']);
   else if (name === 'read_skill') data.resource = pick(result, ['id', 'name', 'version', 'file', 'sha256', 'nextOffset']);
   else if (name === 'gmail_read') data.mailbox = { readOnly: true, ...(Array.isArray(result.messages) ? { count: result.messages.length } : {}) };
   else if (['read_session_memory', 'expand_session_memory', 'search_knowledge', 'recall', 'get_task_state'].includes(name)) {

@@ -12,6 +12,7 @@ import { artifact } from './evidence.js';
 import { assertScopeOperation } from './program-scope.js';
 import { diagnosticRedactor } from './diagnostic-redaction.js';
 import { isModelRequestGuardUrl } from './model-request-guard.js';
+import { activeBackoff, backoffOwner, rememberBackoff, responseConstraint } from './http-backoff.js';
 
 const sensitive = /authorization|cookie|password|passwd|secret|token|api[-_]?key/i;
 export function redactedHeaders(headers) { return Object.fromEntries(Object.entries(headers).map(([k, v]) => [k, sensitive.test(k) ? '[redacted]' : v])); }
@@ -59,7 +60,11 @@ function modelHost(hostname, provider) {
   return excluded.some(domain => hostname === domain || hostname.endsWith('.' + domain));
 }
 export class TrafficRecorder {
-  constructor(session, provider, ui) { Object.assign(this, { session, provider, ui }); this.sockets = new Set(); this.token = randomUUID(); }
+  constructor(session, provider, ui, { respectBackoff = false } = {}) {
+    Object.assign(this, { session, provider, ui });
+    this.backoffOwner = respectBackoff ? backoffOwner(session) : null;
+    this.sockets = new Set(); this.token = randomUUID();
+  }
   emit(type, data) {
     this.ui.event(type, data);
     if (this.session.parentSessionId) appendEvent(this.session.parentSessionId, type, { ...data, agent: this.session.agentNamespace || this.session.provider });
@@ -111,17 +116,29 @@ export class TrafficRecorder {
     // that is model traffic (never recorded) and a long-lived stream.
     const guarded = isModelRequestGuardUrl(url.href);
     const excluded = guarded || modelHost(url.hostname, this.provider), id = randomUUID(), started = Date.now();
+    if (!excluded && this.backoffOwner) {
+      const pause = activeBackoff(this.backoffOwner, url);
+      if (pause) {
+        this.emit('network.backoff', { sessionId: this.session.id, id, origin: url.origin, reason: pause.reason, until: pause.until, provenance: 'core-policy' });
+        response.writeHead(429, { 'retry-after': Math.max(1, Math.ceil((pause.until - Date.now()) / 1000)), 'cache-control': 'no-store', 'x-bzzy-backoff': 'local' });
+        response.end('BZZY paused requests to this origin after an upstream access limit.');
+        return;
+      }
+    }
     const requestHash = createHash('sha256'), responseHash = createHash('sha256'); let requestBytes = 0, responseBytes = 0;
     const headers = { ...request.headers, host: url.host }; delete headers['proxy-authorization']; delete headers['proxy-connection'];
     const entry = { id, sessionId: this.session.id, method: request.method, url: redactedUrl(url.href), requestHeaders: redactedHeaders(headers), startedAt: now(), provenance: 'proxy-observed' };
     if (!excluded) { putRecord('traffic', id, entry); this.emit('network.request', entry); }
     const upstream = (url.protocol === 'https:' ? https : http).request(url, { method: request.method, headers, agent: false }, incoming => {
+      const constraint = !excluded && responseConstraint(incoming.statusCode, incoming.headers);
+      const hold = constraint && this.backoffOwner ? rememberBackoff(this.backoffOwner, url, constraint, incoming.headers['retry-after']) : null;
       response.writeHead(incoming.statusCode, incoming.headers);
       incoming.on('data', chunk => { responseBytes += chunk.length; responseHash.update(chunk); });
       incoming.pipe(response);
       incoming.once('end', () => {
         if (excluded) return;
-        const result = { ...entry, status: incoming.statusCode, responseHeaders: redactedHeaders(incoming.headers), durationMs: Date.now() - started,
+        const result = { ...entry, status: incoming.statusCode, ...(constraint ? { accessConstraint: constraint } : {}), ...(hold ? { backoffUntil: hold.until } : {}),
+          responseHeaders: redactedHeaders(incoming.headers), durationMs: Date.now() - started,
           requestBytes, responseBytes, requestBodySha256: requestHash.digest('hex'), responseBodySha256: responseHash.digest('hex'), completedAt: now() };
         putRecord('traffic', id, result); this.emit('network.response', result);
       });
@@ -159,16 +176,24 @@ export async function observedRequest(session, input, ui) {
   if (session.policy?.network === 'disabled') throw new Error('Task policy disables network access.');
   if (input.body && typeof input.body !== 'string') throw new Error('HTTP body must be a string.');
   if ((input.body?.length || 0) > 1024 * 1024) throw new Error('HTTP body exceeds 1 MiB.');
+  const owner = backoffOwner(session), pause = activeBackoff(owner, url);
+  if (pause) {
+    emit('network.backoff', { sessionId: session.id, id: randomUUID(), origin: url.origin, reason: pause.reason, until: pause.until, provenance: 'core-policy' });
+    throw Object.assign(new Error(`Requests to this origin are paused until ${new Date(pause.until).toISOString()} (${pause.reason}).`), { code: 'HTTP_BACKOFF' });
+  }
   const id = randomUUID(), started = Date.now(), entry = { id, sessionId: session.id, method, url: redactedUrl(url.href), requestHeaders: redactedHeaders(input.headers || {}), startedAt: now(), provenance: 'host-observed' };
   putRecord('traffic', id, entry); emit('network.request', entry);
   const response = await fetch(url, { method, headers: input.headers || {}, body: input.body, redirect: 'manual', signal: AbortSignal.timeout(Math.min(input.timeoutSeconds || 30, 120) * 1000) });
+  const headers = Object.fromEntries(response.headers), constraint = responseConstraint(response.status, headers);
+  const hold = constraint && rememberBackoff(owner, url, constraint, headers['retry-after']);
   const chunks = []; let bytes = 0, truncated = false;
   for await (const chunk of response.body || []) { bytes += chunk.length; if (bytes > 2 * 1024 * 1024) { truncated = true; break; } chunks.push(chunk); }
   const content = Buffer.concat(chunks), evidence = artifact(session, content, `http-response:${id}`, response.headers.get('content-type') || 'application/octet-stream');
   const textual = /(?:text\/|json|xml|javascript|x-www-form-urlencoded)/i.test(response.headers.get('content-type') || '');
-  const responsePreview = textual ? diagnosticRedactor({ maxString: 8192 }).scrub(content.toString('utf8')) : undefined;
-  const result = { ...entry, status: response.status, responseHeaders: redactedHeaders(Object.fromEntries(response.headers)), durationMs: Date.now() - started, responseBytes: content.length, truncated, evidence: evidence.id, completedAt: now(), redirectFollowed: false,
+  const responsePreview = textual ? diagnosticRedactor({ maxString: 2048 }).scrub(content.toString('utf8')) : undefined;
+  const result = { ...entry, status: response.status, responseHeaders: redactedHeaders(headers), durationMs: Date.now() - started, responseBytes: content.length, truncated, evidence: evidence.id, completedAt: now(), redirectFollowed: false,
+    ...(hold ? { accessConstraint: constraint, backoffUntil: hold.until } : {}),
     ...(responsePreview !== undefined ? { responsePreview, previewRedacted: true } : {}) };
   putRecord('traffic', id, result); emit('network.response', result);
-  return { ...result, preview: content.subarray(0, 8192).toString('utf8'), next: 'Use read_artifact for the recorded response. Redirects require a separate in-scope request.' };
+  return { ...result, preview: responsePreview ?? '', next: hold ? 'Stop requests to this origin and respect backoffUntil.' : 'Use read_artifact for the recorded response. Redirects require a separate in-scope request.' };
 }

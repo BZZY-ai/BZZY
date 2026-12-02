@@ -616,6 +616,7 @@ export class CodexEngine {
     if (this.programScopeAdmission && (result.activePermissionProfile?.id !== programScopePermissionProfile || result.activePermissionProfile.extends != null)) throw new Error('Codex did not activate the restricted program-scope profile. No turn was started.');
     if (this.options.learningReview && (result.activePermissionProfile?.id !== learningPermissionProfile || result.activePermissionProfile.extends != null)) throw new Error('Codex did not activate the isolated learning permission profile. No review was started.');
     if (this.options.agentScope && (result.activePermissionProfile?.id !== agentPermissionProfile || result.activePermissionProfile.extends != null)) throw new Error('Codex did not activate the isolated Agent permission profile. No turn was started.');
+    if (this.programScopeAdmission) recordBackendDiagnostics(this.session, { method: 'program-scope-profile', outcome: 'acknowledged' });
   }
 
   async run(prompt, { goal = false, resumeGoal = false } = {}) {

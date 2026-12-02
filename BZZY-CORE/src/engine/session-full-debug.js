@@ -3,6 +3,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import readline from 'node:readline';
+import { DebugObservations } from './debug-observations.js';
 import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import { transaction, getRecord, digest, now } from './database.js';
@@ -323,12 +324,14 @@ async function captureFullSessionDebug(sessionId, { cwd, output, at, maxContextB
       progress.update({ records: selected.size }, true);
       const records = stream('session/records.jsonl');
       try { for (const row of selected.values()) records.row(row); } finally { records.close(); }
+      const observations = new DebugObservations();
       const events = stream('session/events.jsonl'), pending = new Map(); let messages, count = 0;
       const flush = id => { const message = pending.get(id); if (message) { messages.row(message); pending.delete(id); } };
       try {
         messages = stream('session/messages.jsonl');
         for (const row of db.prepare('SELECT seq,session_id AS sessionId,type,data,created_at AS createdAt FROM events WHERE session_id IN (SELECT value FROM json_each(?)) AND seq<=? ORDER BY seq').iterate(JSON.stringify([...sessionIds]), manifest.cutoffSeq)) {
           const data = JSON.parse(row.data), metadata = data && typeof data === 'object' ? data : {}; count++;
+          observations.observe(row, metadata);
           progress.update({ events: count });
           const skillId = row.type === 'core.usage' && metadata.kind === 'skill' ? metadata.skillId : row.type === 'skill.loaded' ? metadata.skillId : null;
           const skillVersion = row.type === 'core.usage' ? metadata.skillVersion : metadata.version;
@@ -348,6 +351,7 @@ async function captureFullSessionDebug(sessionId, { cwd, output, at, maxContextB
           }
         }
         for (const id of pending.keys()) flush(id); manifest.events = count;
+        manifest.observations = observations.summary();
         progress.update({ events: count }, true);
       } finally { try { events.close(); } finally { messages?.close(); } }
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='knowledge_documents'").get()) {

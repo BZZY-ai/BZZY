@@ -198,7 +198,9 @@ Implemented:
   explicit coverage gaps. New runs record BZZY-generated instructions, catalog
   preparation, provider tool exposure, transport acknowledgments and correlated
   tool attempts/outcomes, without starting diagnostic inference or changing use
-  counts. Existing running sessions can export their already saved records.
+  counts. Debug summaries count completed tool calls, distinguish acknowledged
+  program-scope runs, and report observed traffic limits and browser timing.
+  Existing running sessions can export their already saved records.
   The separate full ZIP adds memory/compactor/learning records, complete scoped
   streams, `.bzzy` notes/ledgers, referenced evidence and skill resources. It
   never reads project files outside `.bzzy` or worker/snapshot workspace copies,

@@ -99,9 +99,77 @@ test('observed textual response previews redact bindings before persistence and 
   const result = await observedRequest(session, { url: `http://127.0.0.1:${port}/response` }, ui());
   assert.equal(result.status, 200); assert.match(result.responsePreview, /safe fixture/);
   assert.doesNotMatch(result.responsePreview, /fixture-secret-response/);
+  assert.equal(result.preview, result.responsePreview);
   assert.equal(result.responseHeaders['set-cookie'], '[redacted]');
   const stored = listRecords('traffic').find(row => row.id === result.id); assert.doesNotMatch(stored.responsePreview, /fixture-secret-response/);
   const { events } = await import('../src/database.js');
   const mirrored = events(parent.id).filter(row => row.type === 'network.response');
   assert.equal(mirrored.length, 1); assert.equal(mirrored[0].data.actorSessionId, session.id); assert.equal(mirrored[0].data.id, result.id);
+});
+
+test('goal proxy and Core HTTP share an upstream hold across recorder restarts and keep local refusals out of observed traffic', async () => {
+  let requests = 0;
+  const port = await listen(http.createServer((request, response) => {
+    requests++;
+    if (request.url === '/limit') response.writeHead(429, { 'retry-after': '120' });
+    else response.writeHead(403, { 'cf-ray': 'ordinary-identifier' });
+    response.end('fixture');
+  }));
+  const origin = `http://127.0.0.1:${port}`;
+  session.contract.scope.allowedTargets = [origin];
+  const open = async () => {
+    recorder = await new TrafficRecorder(session, BUILTINS.codex, ui(), { respectBackoff: true }).open();
+    return new URL(recorder.env.HTTP_PROXY);
+  };
+  let proxy = await open();
+  assert.equal((await throughProxy(proxy, origin + '/forbidden')).status, 403);
+  assert.equal((await throughProxy(proxy, origin + '/limit')).status, 429);
+  assert.equal(seen.filter(row => row.type === 'network.response').at(-1).data.accessConstraint, 'rate-limited');
+  await recorder.close(); proxy = await open();
+  assert.equal((await throughProxy(proxy, origin + '/later')).status, 429);
+  const child = { ...session, id: 'child-fixture', parentSessionId: session.id };
+  await assert.rejects(observedRequest(child, { url: origin }, ui()), { code: 'HTTP_BACKOFF' });
+  assert.equal(requests, 2);
+  assert.equal(seen.filter(row => row.type === 'network.request').length, 2);
+  const holds = seen.filter(row => row.type === 'network.backoff');
+  assert.equal(holds.length, 2); assert.ok(holds[0].data.until > Date.now() + 110000);
+
+  const other = await listen(http.createServer((_request, response) => {
+    response.writeHead(200, { 'cf-mitigated': 'challenge' }); response.end('fixture');
+  }));
+  const another = `http://127.0.0.1:${other}`;
+  session.contract.scope.allowedTargets.push(another);
+  const result = await observedRequest(session, { url: another }, ui());
+  assert.equal(result.accessConstraint, 'challenge'); assert.ok(result.backoffUntil > Date.now());
+  assert.equal((await throughProxy(proxy, another)).status, 429);
+});
+
+test('overlapping responses preserve the longer HTTP-date hold and expiry permits an explicit request', async t => {
+  const at = Date.now(), deadline = Math.ceil(at / 1000) * 1000 + 120000;
+  let clock = at;
+  t.mock.method(Date, 'now', () => clock);
+  let release, received, requests = 0;
+  const waiting = new Promise(resolve => { received = resolve; });
+  const port = await listen(http.createServer((req, res) => {
+    requests++;
+    if (req.url === '/short') {
+      release = () => { res.writeHead(429, { 'retry-after': '2' }); res.end(); };
+      received();
+    } else if (req.url === '/long') {
+      res.writeHead(429, { 'retry-after': new Date(deadline).toUTCString() }); res.end();
+    } else { res.writeHead(200, { 'content-type': 'image/png' }); res.end('binary fixture'); }
+  }));
+  const origin = `http://127.0.0.1:${port}`;
+  session.contract.scope.allowedTargets = [origin];
+  const request = route => observedRequest(session, { url: origin + route }, ui());
+  const pending = request('/short');
+  await waiting;
+  try { assert.equal((await request('/long')).backoffUntil, deadline); } finally { release(); }
+  assert.equal((await pending).backoffUntil, deadline);
+  clock = deadline - 1;
+  await assert.rejects(request('/after'), { code: 'HTTP_BACKOFF' });
+  assert.equal(requests, 2);
+  clock = deadline;
+  const permitted = await request('/after');
+  assert.equal(permitted.status, 200); assert.equal(permitted.preview, ''); assert.equal(requests, 3);
 });
