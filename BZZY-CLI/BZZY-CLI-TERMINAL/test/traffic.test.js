@@ -5,8 +5,10 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import https from 'node:https';
+import net from 'node:net';
 import tls from 'node:tls';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { TrafficRecorder, observedRequest, redactedUrl, redactedHeaders } from '../src/traffic.js';
 import { createSession } from '../src/store.js';
 import { BUILTINS } from '../src/providers.js';
@@ -46,6 +48,34 @@ test('the optional proxy records actual HTTP request and response metadata in re
   assert.equal(record.requestHeaders.authorization, '[redacted]'); assert.equal(record.responseHeaders['set-cookie'], '[redacted]');
   assert.ok(!JSON.stringify(record).includes('Bearer private')); assert.ok(!record.url.includes('api_key=private'));
   assert.ok(seen.some(e => e.type === 'network.request')); assert.ok(seen.some(e => e.type === 'network.response'));
+});
+test('the proxy finishes hashing an upload when the origin responds before the request body ends', async () => {
+  const body = Buffer.from('first chunk and the delayed remainder');
+  const port = await listen(http.createServer((_request, response) => {
+    response.writeHead(200, { 'content-length': '5' }); response.end('early');
+  }));
+  recorder = await new TrafficRecorder(session, { baseUrl: 'https://model.example' }, ui()).open();
+  const proxy = new URL(recorder.env.HTTP_PROXY);
+  const responseText = await new Promise((resolve, reject) => {
+    const socket = net.connect(Number(proxy.port), proxy.hostname, () => {
+      const authorization = 'Basic ' + Buffer.from(`${proxy.username}:${proxy.password}`).toString('base64');
+      socket.write(`POST http://127.0.0.1:${port}/early HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nProxy-Authorization: ${authorization}\r\nContent-Length: ${body.length}\r\nConnection: keep-alive\r\n\r\n`);
+      socket.write(body.subarray(0, 5));
+    });
+    let text = '', finishedRequest = false;
+    socket.on('data', chunk => {
+      text += chunk;
+      if (!finishedRequest && text.includes('\r\n\r\nearly')) {
+        finishedRequest = true;
+        socket.end(body.subarray(5));
+      }
+    });
+    socket.on('end', () => resolve(text)); socket.on('error', reject);
+  });
+  assert.match(responseText, /200 OK/); assert.match(responseText, /early/);
+  const record = listRecords('traffic')[0];
+  assert.equal(record.requestBytes, body.length);
+  assert.equal(record.requestBodySha256, createHash('sha256').update(body).digest('hex'));
 });
 test('model-provider HTTP traffic is forwarded without recording payloads or credentials', async () => {
   const port = await listen(http.createServer((request, response) => response.end('model fixture')));

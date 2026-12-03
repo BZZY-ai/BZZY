@@ -126,9 +126,19 @@ export class TrafficRecorder {
       }
     }
     const requestHash = createHash('sha256'), responseHash = createHash('sha256'); let requestBytes = 0, responseBytes = 0;
+    let requestEnded = false, completedResponse = null, recorded = false;
     const headers = { ...request.headers, host: url.host }; delete headers['proxy-authorization']; delete headers['proxy-connection'];
     const entry = { id, sessionId: this.session.id, method: request.method, url: redactedUrl(url.href), requestHeaders: redactedHeaders(headers), startedAt: now(), provenance: 'proxy-observed' };
     if (!excluded) { putRecord('traffic', id, entry); this.emit('network.request', entry); }
+    const recordCompletedResponse = () => {
+      if (excluded || recorded || !requestEnded || !completedResponse) return;
+      recorded = true;
+      const { status, constraint, hold, headers: responseHeaders } = completedResponse;
+      const result = { ...entry, status, ...(constraint ? { accessConstraint: constraint } : {}), ...(hold ? { backoffUntil: hold.until } : {}),
+        responseHeaders: redactedHeaders(responseHeaders), durationMs: Date.now() - started,
+        requestBytes, responseBytes, requestBodySha256: requestHash.digest('hex'), responseBodySha256: responseHash.digest('hex'), completedAt: now() };
+      putRecord('traffic', id, result); this.emit('network.response', result);
+    };
     const upstream = (url.protocol === 'https:' ? https : http).request(url, { method: request.method, headers, agent: false }, incoming => {
       const constraint = !excluded && responseConstraint(incoming.statusCode, incoming.headers);
       const hold = constraint && this.backoffOwner ? rememberBackoff(this.backoffOwner, url, constraint, incoming.headers['retry-after']) : null;
@@ -137,16 +147,16 @@ export class TrafficRecorder {
       incoming.pipe(response);
       incoming.once('end', () => {
         if (excluded) return;
-        const result = { ...entry, status: incoming.statusCode, ...(constraint ? { accessConstraint: constraint } : {}), ...(hold ? { backoffUntil: hold.until } : {}),
-          responseHeaders: redactedHeaders(incoming.headers), durationMs: Date.now() - started,
-          requestBytes, responseBytes, requestBodySha256: requestHash.digest('hex'), responseBodySha256: responseHash.digest('hex'), completedAt: now() };
-        putRecord('traffic', id, result); this.emit('network.response', result);
+        completedResponse = { status: incoming.statusCode, constraint, hold, headers: incoming.headers };
+        recordCompletedResponse();
       });
     });
     if (!guarded) upstream.setTimeout(60000, () => upstream.destroy(new Error('Proxy upstream timeout.')));
     upstream.on('socket', socket => { this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); });
     upstream.on('error', error => { if (!response.headersSent) response.writeHead(502); response.end(); if (!excluded) { putRecord('traffic', id, { ...entry, error: error.message }); this.emit('network.error', { ...entry, message: error.message }); } });
-    request.on('data', chunk => { requestBytes += chunk.length; requestHash.update(chunk); }); request.pipe(upstream);
+    request.on('data', chunk => { requestBytes += chunk.length; requestHash.update(chunk); });
+    request.once('end', () => { requestEnded = true; recordCompletedResponse(); });
+    request.pipe(upstream);
     request.on('aborted', () => upstream.destroy());
     response.on('close', () => { if (!response.writableFinished) upstream.destroy(); });
   }
