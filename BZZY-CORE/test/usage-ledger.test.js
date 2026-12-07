@@ -453,3 +453,47 @@ test('the BRAIN and HANDS summary shows new tokens so resent context is not read
   assert.equal(delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
     { ...inflated, supervisorFreshTokens: null }).length, 3);
 });
+
+test('the supervisor only meters work an executor could do, and a reviewed assignment refills it', async () => {
+  const { observeHandsOnTool, handsOnState, refillHandsOn, handsOnDefaults } = await import('../src/engine/delegation-usage.js');
+  session.mode = 'delegate';
+  session.goal = newGoal('Delegate the execution.', null); saveSession(session);
+  // Supervision is free: judging, recording and assigning are never counted.
+  for (const name of ['checkpoint', 'read_artifact', 'delegate', 'review_assignment', 'search_knowledge']) {
+    observeHandsOnTool(session, { name, actorRole: 'main' });
+  }
+  assert.equal(handsOnState(session).supervisor, 0, 'supervising is not executing');
+
+  for (let i = 0; i < handsOnDefaults.allowance; i++) observeHandsOnTool(session, { name: 'shell', actorRole: 'main' });
+  assert.equal(handsOnState(session).supervisor, handsOnDefaults.allowance);
+  assert.equal(handsOnState(session).exceeded, false, 'the allowance itself is not a breach');
+  observeHandsOnTool(session, { name: 'edit', actorRole: 'main' });
+  assert.equal(handsOnState(session).exceeded, true, 'the brain is now doing the executor’s job');
+
+  // Worker calls are counted for the breakdown but never spend the allowance.
+  for (let i = 0; i < 50; i++) observeHandsOnTool(session, { name: 'shell', actorRole: 'worker' });
+  assert.equal(handsOnState(session).delegated, 50);
+  assert.equal(handsOnState(session).sinceAssignment, handsOnDefaults.allowance + 1);
+
+  refillHandsOn(session);
+  const refilled = handsOnState(session);
+  assert.equal(refilled.exceeded, false, 'delegating buys the right to work directly again');
+  assert.equal(refilled.sinceAssignment, 0);
+  assert.equal(refilled.supervisor, handsOnDefaults.allowance + 1, 'the goal total is never reset');
+  assert.equal(refilled.delegated, 50);
+
+  // Solo sessions are untouched by any of this.
+  const solo = { ...session, mode: 'solo', goal: newGoal('Work alone.', null) };
+  observeHandsOnTool(solo, { name: 'shell', actorRole: 'main' });
+  assert.equal(handsOnState(solo).supervisor, 0);
+});
+
+test('the summary names who actually did the executable work', async () => {
+  const { delegationTokenLines } = await import('../src/engine/delegation-format.js');
+  // The measured goal: 2,236 shell + 402 edits + 14 web by the brain.
+  const lines = delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
+    { supervisorTokens: 581_270_983, delegatedTokens: 176_901_184, totalTokens: 758_172_167, complete: true,
+      assignmentCount: 19, providers: [{ provider: 'deepseek', model: 'deepseek-flash', available: true }], agents: [],
+      handsOn: { supervisor: 2652, delegated: 2354, sinceAssignment: 0, allowance: 25, refill: 25, exceeded: false } });
+  assert.match(lines.at(-1), /HANDS-ON CALLS: BRAIN 2,652 · HANDS 2,354 · 53% done by the brain/);
+});

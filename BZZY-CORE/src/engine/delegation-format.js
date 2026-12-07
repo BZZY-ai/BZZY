@@ -22,5 +22,13 @@ export function delegationTokenLines(session, usage) {
     ...(usage.supervisorFreshTokens != null && usage.delegatedFreshTokens != null
       ? [`NEW TOKENS (excludes resent context): BRAIN ${usage.supervisorFreshTokens.toLocaleString()} · HANDS ${usage.delegatedFreshTokens.toLocaleString()}`]
       : []),
+    // Executable work actually performed by each side. In Delegate the BRAIN
+    // should be planning and judging, so a brain share near or above the HANDS
+    // means the supervisor is doing the executor's job — the expensive way,
+    // since each of its calls resends the whole thread.
+    ...(usage.handsOn && (usage.handsOn.supervisor || usage.handsOn.delegated)
+      ? [`HANDS-ON CALLS: BRAIN ${usage.handsOn.supervisor.toLocaleString()} · HANDS ${usage.handsOn.delegated.toLocaleString()}`
+        + ` · ${Math.round(100 * usage.handsOn.supervisor / (usage.handsOn.supervisor + usage.handsOn.delegated))}% done by the brain`]
+      : []),
   ];
 }

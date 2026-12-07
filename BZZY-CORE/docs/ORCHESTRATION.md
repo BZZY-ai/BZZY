@@ -45,6 +45,25 @@ unreported split stays unknown rather than counting resent context as work.
 Request count, not token total, is what a per-request provider quota spends:
 the same goal made 3,488 BRAIN requests against 909 HANDS requests.
 
+That goal also shows why the protocol above is not sufficient on its own. It
+instructs BRAIN to delegate routine execution, and BRAIN still ran 2,236 shell
+commands and 402 edits itself: 52.9% of every hands-on call in the goal, more
+than its nineteen executors combined. A prompt is not a boundary, so Core meters
+the work. Executable supervisor calls (`shell`, `edit`, `web`) are counted
+against an allowance; supervision is never counted, including checkpoints,
+evidence reads, assignments, reviews and knowledge tools. Worker calls are
+counted for the breakdown but never spend the allowance.
+
+Reviewing an assignment refills it, whatever the outcome, so delegating is what
+earns the right to work directly and a worker that failed can still be taken
+over. Each authorized run also starts fresh, so resuming never pauses again
+immediately. Exceeding the allowance with no assignment outstanding pauses the
+goal as `supervisor_hands_on_limit`, which reports as stalled; the goal, its
+evidence and its budgets are retained, exactly as other bounded stops behave.
+`workerBudgetPolicy.supervisorHandsOnAllowance` and `supervisorHandsOnRefill`
+tune it, and `delegationUsage().handsOn` plus the summary's `HANDS-ON CALLS`
+line report who actually did the executable work. Solo sessions are unaffected.
+
 HANDS can report `finish_assignment` with `status: needs_context` and explicit
 questions. Core records an idempotent request pinned to assignment, round and
 source instruction revision; the worker stops. The supervisor sees it in compact

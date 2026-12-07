@@ -13,7 +13,7 @@ import { reclaimAssignmentWorker } from './workspace-reclaim.js';
 import { home, privateDir, writeJson, readJson } from './files.js';
 import { root, runtimeEnv } from './process.js';
 import { identityAlive, processIdentity, reconcileSession } from './recovery.js';
-import { assignmentCounts, activeAssignmentsFor, budgetUsage, currentAssignmentUsage } from './delegation-usage.js';
+import { assignmentCounts, activeAssignmentsFor, budgetUsage, currentAssignmentUsage, refillHandsOn } from './delegation-usage.js';
 import { compactAssignmentRound } from './assignment-views.js';
 import { createMissionContext, missionSourceRevision, missionContextCurrent } from './mission-context.js';
 import { assertShareText, sharedSecrets } from './share-bundle-policy.js';
@@ -437,6 +437,10 @@ export function reviewAssignment(parent, id, input) {
     putRecord('review', review.id, review, db); putRecord('assignment', id, { ...latest, closure: input.outcome, review }, db); appendEvent(parent.id, 'assignment.reviewed', review, db);
     recordRoutingReview(parent, latest, review, db);
   });
+  // Reviewing an assignment restores the supervisor's hands-on allowance, so
+  // delegating is what buys the right to work directly. Any reviewed outcome
+  // counts: a worker that failed still has to be taken over by the brain.
+  refillHandsOn(parent);
   // A worker copy for an assignment closed without acceptance is never applied
   // or resumed, so reclaim its disk immediately. An accepted one is kept until
   // applyAssignment finishes reading it.

@@ -16,5 +16,5 @@ export const isStalledGoal = goal => {
   if (!goal) return false;
   const status = canonicalGoalStatus(goal.status), reason = canonicalGoalReason(goal.reason);
   return ['blocked', 'usage_limited', 'budget_limited', 'awaiting_review'].includes(status)
-    || status === 'paused' && ['turn_limit', 'recovery_required', 'context_no_progress'].includes(reason);
+    || status === 'paused' && ['turn_limit', 'recovery_required', 'context_no_progress', 'supervisor_hands_on_limit'].includes(reason);
 };

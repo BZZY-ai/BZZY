@@ -64,6 +64,60 @@ function assignmentAccounting(usage, allowance, state) {
     conservative: uncertainFinished, unboundedUnknown: uncertainFinished && !bounded };
 }
 export const assignmentBudgetUsage = job => currentAssignmentUsage(job).chargedTokens;
+// ---- Supervisor hands-on work ----------------------------------------------
+// In Delegate the BRAIN is meant to plan and judge while the HANDS execute, and
+// the supervisor protocol says so in the strongest terms it can. A measured goal
+// ignored it 2,652 times: the brain ran 2,236 shell commands and 402 edits
+// itself, 52.9% of all hands-on calls, more than nineteen executors combined.
+// A prompt is not a boundary, so Core counts the work instead.
+//
+// Tokens were the wrong meter (99.3% of them are resent cache). What costs money
+// is the brain's tool round-trips: Codex sends a fresh request carrying the whole
+// thread for every one, so cost grows with calls AND with thread length. 2,652 of
+// them at ultra effort spent a month's plan allowance in a night.
+//
+// Supervision is free: only work an executor could have done is counted, never
+// checkpoints, evidence reads, assignments or knowledge tools. The allowance
+// refills whenever an assignment is reviewed, so delegating is what earns the
+// right to work directly, and a goal that delegates normally never reaches it.
+const handsOnTools = new Set(['shell', 'edit', 'web']);
+export const handsOnDefaults = { allowance: 25, refill: 25 };
+const handsOnPolicy = session => {
+  const configured = session?.goal?.workerBudgetPolicy || {};
+  const value = (key, fallback) => Number.isSafeInteger(configured[key]) && configured[key] > 0 ? configured[key] : fallback;
+  return { allowance: value('supervisorHandsOnAllowance', handsOnDefaults.allowance),
+    refill: value('supervisorHandsOnRefill', handsOnDefaults.refill) };
+};
+export function handsOnState(session) {
+  const goal = session?.goal;
+  if (!goal) return null;
+  const { allowance, refill } = handsOnPolicy(session);
+  const state = goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
+  return { ...state, allowance, refill, exceeded: state.sinceAssignment > (state.budget ?? allowance) };
+}
+// Called for every recorded tool event. Returns the updated state without
+// saving: the session is persisted by its normal lifecycle.
+export function observeHandsOnTool(session, data) {
+  if (session?.mode !== 'delegate' || !session.goal || !handsOnTools.has(data?.name)) return null;
+  const role = data.actorRole;
+  if (!['main', 'worker', 'subagent'].includes(role)) return null;
+  const { allowance } = handsOnPolicy(session);
+  const state = session.goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
+  if (role === 'main') { state.supervisor++; state.sinceAssignment++; } else state.delegated++;
+  state.budget ??= allowance;
+  session.goal.handsOn = state;
+  return handsOnState(session);
+}
+// A reviewed assignment restores the allowance. Delegation is the only thing
+// that does, which is the incentive the prompt alone could not create.
+export function refillHandsOn(session) {
+  if (session?.mode !== 'delegate' || !session.goal) return null;
+  const { allowance, refill } = handsOnPolicy(session);
+  const state = session.goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
+  state.sinceAssignment = 0; state.budget = refill;
+  session.goal.handsOn = state;
+  return handsOnState(session);
+}
 // Fresh tokens: the input a provider actually had to read, plus output. A
 // backend that resends the whole thread each request reports cumulative input
 // that is overwhelmingly cache, so comparing a long-lived supervisor thread
@@ -133,10 +187,12 @@ export function delegationUsage(session) {
   const totalTokens = (ownTokens || 0) + delegatedTokens, chargedTotalTokens = chargedSupervisorTokens + chargedDelegatedTokens;
   const invalidAggregate = !Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(chargedTotalTokens);
   unboundedUnknown ||= invalidAggregate;
+  const handsOn = handsOnState(session);
   const supervisorFreshTokens = freshTokens(session.usage);
   const totalFreshTokens = supervisorFreshTokens == null || delegatedFreshTokens == null ? null : supervisorFreshTokens + delegatedFreshTokens;
   return { supervisorTokens: ownTokens, delegatedTokens, totalTokens,
     supervisorFreshTokens, delegatedFreshTokens, totalFreshTokens,
+    ...(handsOn ? { handsOn } : {}),
     chargedSupervisorTokens, chargedDelegatedTokens, chargedTotalTokens,
     unknownAssignmentCount, unknownSupervisorRuns: ownAccounting?.unknownRuns || 0, unboundedUnknown,
     complete: ownTokens != null && !invalidSupervisorUsage && !invalidAggregate && (ownAccounting ? ownAccounting.accountingComplete : Boolean(normalizedUsage(session.usage)?.accountingComplete || count(session.goal?.nativeTokensUsed) != null || count(session.goal?.supervisorTokensUsed) != null)) && available,

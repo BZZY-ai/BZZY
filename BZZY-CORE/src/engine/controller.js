@@ -17,7 +17,7 @@ import { cancelAssignment, waitAssignment } from './delegation.js';
 import { TrafficRecorder } from './traffic.js';
 import { closeOpenActivities } from './activity.js';
 import { ActivityReporter } from './live-activity.js';
-import { activeAssignmentsFor, delegationUsage, assignmentCounts, budgetUsage } from './delegation-usage.js';
+import { activeAssignmentsFor, delegationUsage, assignmentCounts, budgetUsage, observeHandsOnTool, handsOnState, refillHandsOn } from './delegation-usage.js';
 import { getWorkerBudgetSettings, assignmentBudgetView } from './worker-budget.js';
 import { duration } from './format-duration.js';
 import { delegationTokenLines } from './delegation-format.js';
@@ -93,13 +93,22 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
     stop(job?.stopAction === 'cancel' ? 'cancelled' : job?.stopAction === 'pause' ? 'user_pause' : 'interrupted');
   };
   const recorded = { interactive: ui.interactive, json: ui.json, newline: ui.newline.bind(ui), ask: ui.ask.bind(ui), approve: ui.approve.bind(ui),
-    event(type, data = {}) { if (type === 'text') fullText += data.text || ''; if (!ui.persistsEvents) appendEvent(session.id, type, data); ui.event(type, data); } };
+    event(type, data = {}) { if (type === 'text') fullText += data.text || '';
+      // Count the supervisor's own executable work as it happens. Native shell
+      // and edit calls are run by the backend, not through Core's tool gate, so
+      // this observation is the only place they can be metered.
+      if (type === 'tool') observeHandsOnTool(session, data);
+      if (!ui.persistsEvents) appendEvent(session.id, type, data); ui.event(type, data); } };
   process.on('SIGINT', interrupt); process.on('SIGTERM', interrupt); ui.beforeOutput = () => indicator.stop();
   try {
     if (!agentScope && (options.strictPolicy || goal && session.mode === 'delegate')) requireSandbox(goal && session.mode === 'delegate' ? 'Delegate workers' : 'Enforced task policies');
     initializeProject(session);
     if (session.contract) writeProjectRecord(session, 'contracts', session.goal?.id || session.id, session.contract);
     if (goal && !session.startSnapshotId && !['executor', 'reviewer'].includes(session.role)) session.startSnapshotId = snapshotWorkspace(session, 'run-start', { ui: recorded }).id;
+    // Each authorized run starts the supervisor's hands-on allowance fresh, so
+    // an owner who resumes after this limit is never paused again immediately.
+    // The goal's lifetime totals are kept; only the since-delegation count resets.
+    if (goal) refillHandsOn(session);
     session.executionState = 'running'; if (goal) { session.goal.status = 'active'; session.deferTerminalNotification = true; }
     if (goal && session.goal.supervisorUsageBase == null) session.goal.supervisorUsageBase = Math.max(0, (session.usage?.tokens || 0) - (session.goal.nativeTokensUsed ?? session.goal.supervisorTokensUsed ?? 0));
     putRecord('run', session.id, run); saveSession(session);
@@ -169,6 +178,13 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
             recorded.event('delegation.usage', usage);
           }
           if (session.goal.tokenBudget != null && budgetUsage(session) >= session.goal.tokenBudget) stop('token_limit');
+          // The brain has done more executable work than its allowance without
+          // delegating. Stopping at this boundary is deliberate: the supervisor
+          // thread grows with every one of these calls, so each later one costs
+          // more than the last, and an unattended run spends fastest exactly
+          // when it has stopped delegating. A reviewed assignment refills it.
+          const hands = handsOnState(session);
+          if (hands?.exceeded && !activeAssignmentsFor(session).length) stop('supervisor_hands_on_limit');
         } else if (!goal && options.tokenBudget != null && budgetUsage({ ...session, goal: null }) >= options.tokenBudget) stop('token_limit');
         if (session.assignmentId) {
           const assignment = getRecord('assignment', session.assignmentId), parent = assignment?.parentSessionId && loadSession(assignment.parentSessionId);
