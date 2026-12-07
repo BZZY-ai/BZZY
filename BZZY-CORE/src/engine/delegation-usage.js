@@ -64,6 +64,18 @@ function assignmentAccounting(usage, allowance, state) {
     conservative: uncertainFinished, unboundedUnknown: uncertainFinished && !bounded };
 }
 export const assignmentBudgetUsage = job => currentAssignmentUsage(job).chargedTokens;
+// Fresh tokens: the input a provider actually had to read, plus output. A
+// backend that resends the whole thread each request reports cumulative input
+// that is overwhelmingly cache, so comparing a long-lived supervisor thread
+// against short worker threads on raw totals says more about thread length
+// than about work done. Null whenever the backend did not report the cached
+// share: an unknown split stays unknown and is never guessed at.
+export function freshTokens(value) {
+  const input = count(value?.inputTokens), cached = count(value?.cachedInputTokens), output = count(value?.outputTokens);
+  if (input == null || cached == null || cached > input) return null;
+  return input - cached + (output ?? 0);
+}
+const addFresh = (total, value) => { const fresh = freshTokens(value); return fresh == null || total == null ? null : total + fresh; };
 export function supervisorTokens(session) {
   const attributed = supervisorAccounting(session);
   if (attributed) return attributed.tokens;
@@ -94,7 +106,7 @@ export function delegationUsage(session) {
     LEFT JOIN records wr ON wr.kind='run' AND wr.id=w.id
     LEFT JOIN records ur ON ur.kind='usage.run' AND ur.id=json_extract(wr.data,'$.id')
     WHERE a.kind='assignment' AND ${assignmentFilter(session, 'a.data')} ORDER BY a.updated_at DESC,a.id`).all(...assignmentParameters(session));
-  let delegatedTokens = 0, chargedDelegatedTokens = 0, available = true, unknownAssignmentCount = 0, unboundedUnknown = false;
+  let delegatedTokens = 0, chargedDelegatedTokens = 0, available = true, unknownAssignmentCount = 0, unboundedUnknown = false, delegatedFreshTokens = 0;
   const agents = [], providers = new Map();
   for (const row of rows) {
     const live = row.live ? JSON.parse(row.live) : null, reported = row.reported ? JSON.parse(row.reported) : null;
@@ -102,13 +114,15 @@ export function delegationUsage(session) {
       state: row.usageRunState, accountingComplete: row.usageRunComplete === 1,
     } : null, row.state) || (row.preWorkerZero ? preWorkerUsage : null);
     const accounting = assignmentAccounting(usage, row.allowance, row.state);
-    const item = { assignmentId: row.id, provider: row.provider, model: row.model, tokens: usage?.tokens ?? null, available: Boolean(usage?.available),
+    const item = { assignmentId: row.id, provider: row.provider, model: row.model, tokens: usage?.tokens ?? null, freshTokens: freshTokens(usage), available: Boolean(usage?.available),
       ...accounting, elapsedSeconds: row.elapsed ?? reported?.elapsedSeconds ?? null };
+    delegatedFreshTokens = addFresh(delegatedFreshTokens, usage);
     delegatedTokens += item.tokens || 0; chargedDelegatedTokens += item.chargedTokens; available &&= item.accountingComplete;
     unknownAssignmentCount += item.conservative ? 1 : 0; unboundedUnknown ||= item.unboundedUnknown;
     if (agents.length < 32) agents.push(item);
-    const key = JSON.stringify([item.provider, item.model]), group = providers.get(key) || { provider: item.provider, model: item.model, tokens: 0, chargedTokens: 0, assignments: 0, available: true };
-    group.tokens += item.tokens || 0; group.chargedTokens += item.chargedTokens; group.assignments++; group.available &&= item.accountingComplete; providers.set(key, group);
+    const key = JSON.stringify([item.provider, item.model]), group = providers.get(key) || { provider: item.provider, model: item.model, tokens: 0, freshTokens: 0, chargedTokens: 0, assignments: 0, available: true };
+    group.tokens += item.tokens || 0; group.freshTokens = addFresh(group.freshTokens, usage);
+    group.chargedTokens += item.chargedTokens; group.assignments++; group.available &&= item.accountingComplete; providers.set(key, group);
   }
   const ownTokens = supervisorTokens(session);
   const ownAccounting = supervisorAccounting(session);
@@ -119,7 +133,10 @@ export function delegationUsage(session) {
   const totalTokens = (ownTokens || 0) + delegatedTokens, chargedTotalTokens = chargedSupervisorTokens + chargedDelegatedTokens;
   const invalidAggregate = !Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(chargedTotalTokens);
   unboundedUnknown ||= invalidAggregate;
+  const supervisorFreshTokens = freshTokens(session.usage);
+  const totalFreshTokens = supervisorFreshTokens == null || delegatedFreshTokens == null ? null : supervisorFreshTokens + delegatedFreshTokens;
   return { supervisorTokens: ownTokens, delegatedTokens, totalTokens,
+    supervisorFreshTokens, delegatedFreshTokens, totalFreshTokens,
     chargedSupervisorTokens, chargedDelegatedTokens, chargedTotalTokens,
     unknownAssignmentCount, unknownSupervisorRuns: ownAccounting?.unknownRuns || 0, unboundedUnknown,
     complete: ownTokens != null && !invalidSupervisorUsage && !invalidAggregate && (ownAccounting ? ownAccounting.accountingComplete : Boolean(normalizedUsage(session.usage)?.accountingComplete || count(session.goal?.nativeTokensUsed) != null || count(session.goal?.supervisorTokensUsed) != null)) && available,

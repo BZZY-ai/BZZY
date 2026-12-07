@@ -400,3 +400,56 @@ readline.createInterface({input:process.stdin}).on('line', line => {
     if (previousBinary === undefined) delete process.env.BZZY_CLAUDE_BIN; else process.env.BZZY_CLAUDE_BIN = previousBinary;
   }
 });
+
+// Codex resends the whole thread on every request, so a supervisor's long-lived
+// thread accumulates cumulative input that is almost entirely cache while each
+// worker runs a short fresh one. A measured delegate goal reported 581M
+// supervisor against 177M delegated and read as the brain outspending its
+// executors 3:1, when the fresh tokens behind those totals were 5.20M and
+// 4.65M — near parity. The raw totals describe thread length, not work.
+test('delegation usage separates fresh tokens from resent cache, and leaves an unreported split unknown', () => {
+  session.goal = newGoal('Compare supervisor and executor spend.', null); saveSession(session);
+  // Supervisor: a long thread, 97% of its reported input is cache.
+  session.usage = { tokens: 581_000_000, inputTokens: 100_000_000, cachedInputTokens: 97_000_000, outputTokens: 1_000_000, available: true };
+  session.goal.nativeTokensUsed = 581_000_000; saveSession(session);
+  const assignment = id => ({ id, parentSessionId: session.id, goalId: session.goal.id, currentRound: 1,
+    selection: { provider: 'deepseek', model: 'deepseek-flash' },
+    latestReport: { usage: { tokens: 88_000_000, inputTokens: 9_000_000, cachedInputTokens: 7_000_000, outputTokens: 500_000,
+      available: true, accountingComplete: true } } });
+  for (const id of ['a1', 'a2']) {
+    putRecord('assignment', id, assignment(id));
+    putRecord('round', `${id}:1`, { id: `${id}:1`, state: 'completed' });
+  }
+  const usage = delegationUsage(session);
+  assert.equal(usage.supervisorTokens, 581_000_000);
+  assert.equal(usage.delegatedTokens, 176_000_000, 'raw totals still read as a 3:1 supervisor share');
+  // Fresh work: 3,000,000 + 1,000,000 against two workers at 2,000,000 + 500,000.
+  assert.equal(usage.supervisorFreshTokens, 4_000_000);
+  assert.equal(usage.delegatedFreshTokens, 5_000_000);
+  assert.equal(usage.totalFreshTokens, 9_000_000);
+  assert.ok(usage.delegatedFreshTokens > usage.supervisorFreshTokens,
+    'the executors did more real work than the raw totals suggest');
+  assert.equal(usage.providers[0].freshTokens, 5_000_000);
+
+  // A backend that never reported its cached share leaves the split unknown
+  // rather than letting resent context be counted as work.
+  session.usage = { tokens: 581_000_000, inputTokens: 100_000_000, outputTokens: 1_000_000, available: true };
+  session.goal.nativeTokensUsed = 581_000_000; saveSession(session);
+  const unreported = delegationUsage(session);
+  assert.equal(unreported.supervisorFreshTokens, null);
+  assert.equal(unreported.totalFreshTokens, null);
+  assert.equal(unreported.supervisorTokens, 581_000_000, 'the existing totals are unchanged');
+});
+
+test('the BRAIN and HANDS summary shows new tokens so resent context is not read as work', async () => {
+  const { delegationTokenLines } = await import('../src/engine/delegation-format.js');
+  const inflated = { supervisorTokens: 581_270_983, delegatedTokens: 176_901_184, totalTokens: 758_172_167,
+    supervisorFreshTokens: 5_202_550, delegatedFreshTokens: 4_653_969, complete: true, assignmentCount: 19,
+    providers: [{ provider: 'deepseek', model: 'deepseek-flash', available: true }], agents: [] };
+  const lines = delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' }, inflated);
+  assert.match(lines[0], /BRAIN.*581,270,983/);
+  assert.match(lines[3], /NEW TOKENS \(excludes resent context\): BRAIN 5,202,550 · HANDS 4,653,969/);
+  // Without a reported cache share the line is absent rather than invented.
+  assert.equal(delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
+    { ...inflated, supervisorFreshTokens: null }).length, 3);
+});

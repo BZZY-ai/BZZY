@@ -32,6 +32,19 @@ BRAIN retains strategy and final judgment. HANDS receives the mission brief plus
 its bounded assignment, inherited permissions, selected evidence and isolated
 workspace. Follow-ups keep the same worker conversation.
 
+The BRAIN and HANDS token totals are cumulative reported usage, and a backend
+that resends the whole thread on every request makes them mostly resent
+context. BRAIN holds one long-lived thread while each worker runs a short one,
+so comparing those totals compares thread length more than work done: a
+measured delegate goal reported 581M for BRAIN against 177M for HANDS, while
+the new tokens behind them were 5.20M and 4.65M. The summary therefore also
+reports `NEW TOKENS (excludes resent context)`, and `delegationUsage` exposes
+`supervisorFreshTokens`, `delegatedFreshTokens` and `totalFreshTokens`, each
+null when the backend did not report which share of its input was cached. An
+unreported split stays unknown rather than counting resent context as work.
+Request count, not token total, is what a per-request provider quota spends:
+the same goal made 3,488 BRAIN requests against 909 HANDS requests.
+
 HANDS can report `finish_assignment` with `status: needs_context` and explicit
 questions. Core records an idempotent request pinned to assignment, round and
 source instruction revision; the worker stops. The supervisor sees it in compact

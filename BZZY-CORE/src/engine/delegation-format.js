@@ -13,5 +13,14 @@ export function delegationTokenLines(session, usage) {
     `BRAIN${modelLabel(session) ? ' · ' + modelLabel(session) : ''}: ${tokens(usage.supervisorTokens)}`,
     `HANDS / EXECUTOR${modelLabel(executor) ? ' · ' + modelLabel(executor) : ''}: ${hands}`,
     `TOTAL: ${tokens(usage.totalTokens, usage.complete)}${usage.complete ? '' : ' · some usage unavailable'}`,
+    // The totals above are dominated by context the backend resends on every
+    // request. A supervisor holds one long thread while each worker runs a
+    // short one, so those totals compare thread length more than work: a real
+    // delegate goal read as 581M brain against 177M hands while the new
+    // tokens behind them were 5.2M and 4.65M. Shown only when the backend
+    // reported which share was cached; an unknown split is never guessed.
+    ...(usage.supervisorFreshTokens != null && usage.delegatedFreshTokens != null
+      ? [`NEW TOKENS (excludes resent context): BRAIN ${usage.supervisorFreshTokens.toLocaleString()} · HANDS ${usage.delegatedFreshTokens.toLocaleString()}`]
+      : []),
   ];
 }

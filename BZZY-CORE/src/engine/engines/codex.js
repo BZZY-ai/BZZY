@@ -790,7 +790,16 @@ export class CodexEngine {
         : input != null ? Math.max(0, input - (Number.isSafeInteger(previousInput) && previousInput <= input ? previousInput : 0)) : null;
       this.session.usage = { ...(this.session.usage || {}), ...(input != null ? { inputTokens: input, inputThreadRef: usageThreadRef } : {}),
         ...(lastInput > 0 ? { lastRequestInputTokens: lastInput } : {}),
-        ...(Number.isSafeInteger(detail?.outputTokens) && detail.outputTokens >= 0 ? { outputTokens: detail.outputTokens } : {}), tokens: (this.session.engineTokenOffset || 0) + (params.tokenUsage?.total?.totalTokens || 0), available: true, source: 'backend-reported' };
+        ...(Number.isSafeInteger(detail?.outputTokens) && detail.outputTokens >= 0 ? { outputTokens: detail.outputTokens } : {}),
+        // Retain the cached share of that input. Codex resends the whole thread
+        // on every request, so a supervisor's cumulative token count is almost
+        // entirely cache: a measured delegate goal reported 581M supervisor
+        // against 177M delegated, while the fresh tokens behind them were
+        // 5.2M and 4.65M. Without this the two can only be compared on a
+        // number that mostly counts re-sent context.
+        ...(Number.isSafeInteger(detail?.cachedInputTokens) && detail.cachedInputTokens >= 0 && input != null && detail.cachedInputTokens <= input
+          ? { cachedInputTokens: detail.cachedInputTokens } : {}),
+        tokens: (this.session.engineTokenOffset || 0) + (params.tokenUsage?.total?.totalTokens || 0), available: true, source: 'backend-reported' };
       observeRunUsage(this.session, this.options.toolHost?.context?.runId);
       this.ui.event('usage.updated', { provider: this.session.provider, model: this.session.model, ...this.session.usage, detail: params.tokenUsage?.total || null,
         ...(this.session.provider === 'deepseek' ? this.spendingArmed ? { spendingTracked: true, spendingReceiptId: spending?.id || null } : { spendingBaseline: true } : {}) });
