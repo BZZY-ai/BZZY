@@ -247,6 +247,29 @@ records, whose warnings the model still needs. A model's or an owner's own
 publication returns the record that proposal already created. Without this, one
 three-day engagement stored 63 lessons carrying 28 distinct claims.
 
+A lesson has to rest on something that was observed. A cited episode record
+(the host's own record of commands and their outcomes), an attempt inside one,
+or a registered evidence artifact grounds it; the objective, the assistant's own
+prose, an earlier lesson and a model-authored checkpoint are accounts of the
+work and do not, so a lesson citing only those is dropped as `no_observation`.
+On a measured engagement the 62 lessons its reviews proposed cited an earlier
+lesson 110 times and a recorded run 15 times, and 47 of them rested on nothing
+observed. The owner's own words are neither observation nor the agent's opinion:
+a review the owner requested, or one queued by the owner correcting the agent,
+may rest a lesson on the cited user message. A review queued because work
+happened may not, since there the first message is the task itself.
+
+A review whose every proposal was dropped only for that reason completes as no
+change instead of failing: the reviewer had nothing observed to learn from, and
+failing it would back off the route for a model that simply had no evidence in
+front of it. The receipt still records each dropped proposal.
+
+Grounding is what gives a lesson a way to end. A lesson that cites a registered
+artifact becomes stale when that evidence changes or disappears, through the
+existing evidence checks. A lesson that cites only an episode has no such
+automatic condition: it stays a labelled hypothesis until a record contradicts
+or supersedes it, or the owner reviews it.
+
 Each job keeps
 an `outputDiagnostics` receipt of the envelope, the proposals received and
 accepted per kind, and the count of each rejected clause. It contains fixed

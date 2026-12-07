@@ -24,6 +24,7 @@ const kind = 'core.learning.job', active = new Map();
 const reasons = new Set(['finding', 'correction', 'verified_fix', 'goal_complete', 'explicit', 'evaluation',
   'finding_outcome', 'recorded_lesson', 'verified_goal', 'user_correction', 'solved_problem', 'complex_turn', 'worker_outcome', 'skill_feedback', 'goal_finished']);
 const finished = new Set(['completed', 'cancelled', 'failed', 'budget_limited']);
+const ownerWordReasons = new Set(['explicit', 'correction', 'user_correction']);
 const error = (code, message) => Object.assign(new Error(message), { code });
 const publicJob = ({ runner, lease, ...job }) => {
   if (!Array.isArray(job.result?.skillPublications)) return job;
@@ -295,7 +296,11 @@ export function learningMaterial(job) {
   const session = sourceSession(job.sessionId), project = projectFor(session);
   if (project.id !== job.projectId || project.root !== job.projectRoot || (session.agentNamespace ?? null) !== job.agentNamespace) throw error('LEARNING_SCOPE', 'Learning source changed scope.');
   const packet = readLearningPacket(job);
-  return { session, project, packet, material: packet.material,
+  // A review the owner asked for, or one queued by the owner correcting the
+  // agent, is about what the owner said. Every other trigger is about work that
+  // was done, and has to learn from that work (observationalSources below).
+  const ownerWords = [job.reason, ...(job.triggers || []).map(trigger => trigger?.reason)].some(reason => ownerWordReasons.has(reason));
+  return { session, project, packet, material: packet.material, ownerWords,
     allowedEvidence: new Set(packet.material.filter(item => item.type === 'artifact').map(item => item.sourceId)),
     sourcesHash: digest(packet.material), coverage: packet.coverage };
 }
@@ -305,6 +310,7 @@ function reviewPrompt(context) {
 Return JSON only: {"lessons":[{"kind":"hypothesis|failed_approach|decision","statement":"...","rationale":"...","evidence":["artifact-id"],"sourceIds":["source-id"]}],"skills":[{"name":"lowercase-hyphenated-name","domain":"security|general (optional; default security)","description":"When it applies","instructions":"A reusable procedure with prerequisites, checks, limitations and stop conditions","sourceIds":["source-id"]}],"profiles":[{"target":"user|host","text":"Explicit reusable preference or expiring machine fact","reason":"Why it is a correction worth reviewing","sourceId":"user-message-event-id"}]}. At most 4 lessons, 2 skills and 2 optional profile proposals. Profile proposals need explicit user-message support: never infer personal details, account identifiers, target facts or credentials. They remain pending owner review. Never propose a confirmed truth or global activation. Keep project identifiers out of proposed skill instructions; project evidence stays in the private records.
 Prefer a narrow correction to an actually loaded skill, then an existing class method, and create a new skill only for a distinct reusable procedure. Write lessons, not incident logs: keep prerequisites, ordered steps, decisive verification, limitations and the mechanism behind a pitfall. Never add a rule solely because a transient retry worked. A failure followed by success establishes an observed sequence, not a proven cause. No change remains valid even after difficult work when the method is not reusable or evidence is insufficient. Do not invent output to satisfy a quota.
 The records already include this project's recorded lessons. Rewording one is not a new lesson: the host detects a restatement and stores nothing, so the tokens are wasted. Propose a lesson only when it states something the recorded ones do not, and return fewer lessons, or none, when they already cover this material. Prefer the specific and reusable — an exact endpoint, parameter, wire format, precondition or verification step that was actually observed — over a restatement of general caution.
+Every lesson must cite something that was observed: an episode record of commands and their outcomes, a cited attempt inside one, or an evidence artifact. ${context.ownerWords ? 'This review was requested for what the owner said, so a lesson may also rest on a cited user message. Your' : 'The objective, a user instruction, your'} own prose, an earlier lesson and a checkpoint are accounts of the work, not observations of it, and a lesson resting only on those is dropped. Restating the task's own acceptance criteria is never a lesson. Read the episode attempts: what a command actually returned, what failed and what the retry changed, is the material to learn from. When nothing observed supports a lesson, return none.
 Optional output arrays: "resolutions":[{"signatureHash":"host-packet-signature","symptom":"...","rootCause":"Unverified explanation, when supported","fixSteps":["..."],"sourceIds":["packet-source-id"],"evidenceIds":["artifact-id"]}], and "skillUpdates":[{"skillId":"...","baseVersion":"...","baseRevision":1,"rationale":"...","sourceIds":["packet-source-id"],"ops":[{"op":"replace_text","find":"exact existing text","replace":"..."}]}]. At most four resolutions and two updates. Only host-supplied exact skill bases may be patched; updates are staged for review, never activated by this request. Preserve security constraints and stop conditions. Resolution signatures must appear in the packet, and root causes remain hypotheses.
 SOURCE ID RULES: "sourceIds" may contain only these record IDs, copied exactly: ${JSON.stringify(context.material.map(item => item.sourceId))}. "evidence" and "evidenceIds" may contain only the IDs of records whose type is "artifact": ${JSON.stringify([...context.allowedEvidence])}; use [] when none applies. An identifier nested inside a record is not a source ID. Answer with the single JSON object and nothing else: no Markdown fence, no commentary.
 PACKET COVERAGE (JSON):\n${JSON.stringify(context.coverage || {})}
@@ -370,6 +376,7 @@ function reviewEnvelope(text) {
 // that appears in two records resolves to neither.
 function reviewReferences(context) {
   const ids = new Set(context.material.map(item => item.sourceId)), aliases = new Map(), ambiguous = new Set();
+  const types = new Map(context.material.map(item => [item.sourceId, item.type]));
   const alias = (id, sourceId) => {
     if (typeof id !== 'string' || id.length < 8 || id.length > 160 || ids.has(id)) return;
     if (aliases.has(id) && aliases.get(id) !== sourceId) ambiguous.add(id); else aliases.set(id, sourceId);
@@ -385,8 +392,29 @@ function reviewReferences(context) {
     for (const [key, child] of Object.entries(item)) if (key !== 'sourceId') collect(child, item.sourceId, 1);
   }
   for (const id of ambiguous) aliases.delete(id);
-  return { ids, aliases };
+  return { ids, aliases, types };
 }
+// A lesson has to come from something that was observed, not from what the
+// agent said about it. Episodes carry recorded command and tool outcomes, and
+// artifacts are registered evidence; both are things that happened. The goal
+// text, a user instruction, the assistant's own prose, an earlier lesson and a
+// model-authored checkpoint are all the agent's own account, and a conclusion
+// drawn only from those restates the task instead of learning from the work.
+//
+// On a measured engagement the 62 lessons its reviews proposed cited an earlier
+// lesson 110 times and a recorded run 15 times; 47 of them rested on nothing
+// that had been observed and read back as the objective, or as each other,
+// reworded. None carried evidence, so the truth states, evidence hashing and
+// freshness checks that exist to retire a stale claim had nothing to act on.
+//
+// The owner's own words are a third thing, neither observation nor the agent's
+// opinion. A review the owner requested, or one queued by the owner correcting
+// the agent, may rest a lesson on the cited user message. A review queued
+// because work happened may not: there the objective and the first message are
+// the task, already delivered verbatim to every run, and a lesson that restates
+// them is redundant for that goal and wrong for the next one.
+const observationalSources = new Set(['episode', 'artifact', 'attempt', 'outcome']);
+const groundsLesson = (type, context) => observationalSources.has(type) || context.ownerWords === true && type === 'message.user';
 function inspectedRefs(value, references, diagnostics) {
   if (!Array.isArray(value)) rejectProposal('source_ids');
   // Exact record IDs are kept as written. A resolved identifier never adds a
@@ -423,6 +451,8 @@ const reviewValidators = {
     if (!cleanText(item.statement, 2000) || !cleanText(item.rationale, 2000)) rejectProposal('text_bounds');
     const sourceIds = inspectedRefs(item.sourceIds, references, diagnostics);
     const lesson = { kind: item.kind, statement: item.statement, rationale: item.rationale, evidence: inspectedEvidence(item.evidence, context, diagnostics), sourceIds };
+    // Registered evidence, or a cited record of something that actually ran.
+    if (!lesson.evidence.length && !sourceIds.some(id => groundsLesson(references.types?.get(id), context))) rejectProposal('no_observation');
     if (!credentialFree(lesson)) rejectProposal('credentials');
     diagnostics.ignoredFields += Object.keys(item).filter(key => !Object.hasOwn(lesson, key)).length;
     return lesson;
@@ -507,7 +537,16 @@ function parseReview(text, context) {
     if (Object.keys(rejected).length) diagnostics.rejected[name] = rejected;
   }
   const total = counts => Object.values(counts).reduce((sum, count) => sum + count, 0);
-  if (total(diagnostics.proposed) > 0 && total(diagnostics.accepted) === 0) throw invalidOutput('No proposal in the learning output passed validation.', { ...diagnostics, clause: 'no_valid_proposal' });
+  if (total(diagnostics.proposed) > 0 && total(diagnostics.accepted) === 0) {
+    // A reviewer whose every proposal rested on nothing observed had nothing to
+    // learn from this material. That is the valid outcome "no change", reached
+    // clumsily. Failing it would back the route off and count a failure against
+    // a model that simply had no evidence in front of it; the receipt below
+    // still records each dropped proposal.
+    const clauses = new Set(Object.values(diagnostics.rejected).flatMap(group => Object.keys(group)));
+    const onlyUngrounded = clauses.has('no_observation') && [...clauses].every(clause => ['no_observation', 'over_limit'].includes(clause));
+    if (!onlyUngrounded) throw invalidOutput('No proposal in the learning output passed validation.', { ...diagnostics, clause: 'no_valid_proposal' });
+  }
   if (!credentialFree(result)) throw invalidOutput('Learning output contains private credentials.', { ...diagnostics, clause: 'credentials' });
   return { parsed: result, diagnostics };
 }

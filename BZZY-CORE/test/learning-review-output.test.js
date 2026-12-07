@@ -105,16 +105,18 @@ test('uninspected citations are removed, never stored, and a proposal with no in
   let prompt;
   const result = await runLearningJob(job.id, { runReview: async input => { prompt = input.prompt; return { tokens: 200, text: JSON.stringify({ skills: [], lessons: [
     lesson([source.id, 'foreign-record-0001'], { evidence: [saved.id, 'missing-artifact-0001'] }),
-    lesson([session.goal.id]), lesson([episode.attempts[0].id, episode.sourceId]),
-    lesson(['foreign-record-0002'], { evidence: [saved.id] })] }) }; } });
+    lesson([session.goal.id, source.id]), lesson([episode.attempts[0].id, episode.sourceId]),
+    lesson(['foreign-record-0002'], { evidence: [saved.id] }),
+    // The objective alone is the task, not something learned from doing it.
+    lesson([session.goal.id])] }) }; } });
   assert.match(prompt, /SOURCE ID RULES/);
   assert.ok(prompt.includes(JSON.stringify(material.map(item => item.sourceId))), 'the reviewer is told exactly which source IDs exist');
   assert.ok(prompt.includes(JSON.stringify([saved.id])), 'and which of them are evidence artifacts');
   assert.equal(result.state, 'completed'); assert.equal(result.result.lessonIds.length, 3);
-  assert.deepEqual(result.outputDiagnostics.filtered, { sourceIds: 2, aliasedSourceIds: 2, evidence: 1 });
-  assert.deepEqual(result.outputDiagnostics.rejected, { lessons: { source_ids: 1 } });
+  assert.deepEqual(result.outputDiagnostics.filtered, { sourceIds: 2, aliasedSourceIds: 3, evidence: 1 });
+  assert.deepEqual(result.outputDiagnostics.rejected, { lessons: { source_ids: 1, no_observation: 1 } });
   const parsed = getRecord('core.learning.output', job.id).parsed.lessons;
-  assert.deepEqual(parsed.map(item => item.sourceIds), [[source.id], [goalId], [episode.sourceId]]);
+  assert.deepEqual(parsed.map(item => item.sourceIds), [[source.id], [goalId, source.id], [episode.sourceId]]);
   assert.deepEqual(parsed.map(item => item.evidence), [[saved.id], [], []]);
   const inspected = new Set(material.map(item => item.sourceId));
   for (const record of lessons()) {

@@ -14,8 +14,10 @@ import path from 'node:path';
 import { createSession, saveSession } from '../src/engine/store.js';
 import { getProvider } from '../src/engine/providers.js';
 import { projectIdentityForSession } from '../src/engine/project-identity.js';
-import { appendEvent, listRecords, getRecord } from '../src/engine/database.js';
-import { queueLearningReview, runLearningJob, inspectLearningJob } from '../src/engine/learning.js';
+import { appendEvent, listRecords, getRecord, putRecord } from '../src/engine/database.js';
+import { queueLearningReview, runLearningJob, inspectLearningJob, learningMaterial } from '../src/engine/learning.js';
+import { recordWorkObservation } from '../src/engine/episode.js';
+import { randomUUID } from 'node:crypto';
 import { restatesKnowledge } from '../src/engine/knowledge-text.js';
 import { taskKnowledgeBrief } from '../src/engine/task-knowledge-brief.js';
 import { remember } from '../src/engine/memory.js';
@@ -74,12 +76,23 @@ const review = statements => async () => ({ tokens: 4000, text: JSON.stringify({
   lessons: statements.map(statement => ({ kind: 'decision', statement, rationale: 'Recorded in the reviewed material.', evidence: [], sourceIds: [] })),
   skills: [], profiles: [] }) });
 
+// Every real packet carries an episode of recorded runs, and a lesson now has
+// to cite one, so these fixtures record work before reviewing it.
+function recordRun(label) {
+  const runId = randomUUID();
+  putRecord('run', session.id, { id: runId, sessionId: session.id, state: 'running', goalMode: false, goalId: null });
+  recordWorkObservation(session, { runId, itemId: label, command: `curl -s https://example.test/${label}`,
+    name: 'exec_command', kind: 'command_execution', output: 'bounded retry loop ended without a completion signal',
+    failed: true, exitCode: 1, status: 'completed' });
+}
 async function runReviewWith(statements) {
+  recordRun(`attempt-${randomUUID().slice(0, 8)}`);
   const source = appendEvent(session.id, 'message.user', { text: 'Bound the retry loop and keep testing for a high severity issue.' });
   const job = queueLearningReview(session, { reason: 'explicit', sourceId: source.id });
-  // Each proposal cites the inspected user message, as a real review does.
+  const episode = learningMaterial(inspectLearningJob(job.id)).material.find(item => item.type === 'episode');
+  // Each proposal cites the recorded run it came from, as a real review must.
   const cited = statements.map(statement => ({ kind: 'decision', statement, rationale: 'Recorded in the reviewed material.',
-    evidence: [], sourceIds: [`${session.id}:${source.seq}`] }));
+    evidence: [], sourceIds: [episode.sourceId] }));
   await runLearningJob(job.id, { runReview: async () => ({ tokens: 4000, text: JSON.stringify({ lessons: cited, skills: [], profiles: [] }) }) });
   return inspectLearningJob(job.id);
 }
@@ -129,8 +142,7 @@ test('the recall brief delivers each conclusion once instead of spending its bud
 });
 
 test('a reworded procedure reuses its pending candidate instead of staging a synonym', async () => {
-  const source = appendEvent(session.id, 'message.user', { text: 'Bound the interactive challenge retries.' });
-  const cite = [`${session.id}:${source.seq}`];
+  appendEvent(session.id, 'message.user', { text: 'Bound the interactive challenge retries.' });
   const procedure = {
     description: 'When an authorized review repeats an interactive anti-automation challenge without a verified completion signal.',
     instructions: 'Set a small fixed round or elapsed-time budget before the first attempt. Define the verified completion signal in advance. When the budget ends without that signal, stop, record the access surface as blocked, and wait for an owner-approved access route. Never treat repeated rounds as progress.',
@@ -140,7 +152,9 @@ test('a reworded procedure reuses its pending candidate instead of staging a syn
     instructions: 'Decide a small fixed round or elapsed-time budget before the first attempt, and define the verified completion signal in advance. Once the budget ends without that signal, stop, record the access surface as blocked, and wait for an owner-approved access route. Repeated rounds are never progress.',
   };
   const stage = async (name, body) => {
+    recordRun(`skill-${randomUUID().slice(0, 8)}`);
     const job = queueLearningReview(session, { reason: 'explicit', sourceId: appendEvent(session.id, 'message.user', { text: 'Another bounded retry turn.' }).id });
+    const cite = [learningMaterial(inspectLearningJob(job.id)).material.find(item => item.type === 'episode').sourceId];
     await runLearningJob(job.id, { runReview: async () => ({ tokens: 4000, text: JSON.stringify({
       lessons: [], profiles: [], skills: [{ name, domain: 'security', ...body, sourceIds: cite }] }) }) });
     return inspectLearningJob(job.id);
@@ -175,4 +189,64 @@ test('a status code or version is never read as the same claim, and each scope k
     'The listener on port 8443 accepted the upgrade without the original identity.'));
   assert.ok(restatesKnowledge('The endpoint answered HTTP 401 for the anonymous role on every probe.',
     'On every probe the endpoint answered HTTP 401 for the anonymous role.'));
+});
+
+// "An agent may only learn from evidence, never from its own opinion."
+// 62 of the 63 lessons a measured engagement stored cited only the objective
+// and a chat message, and read back as the objective reworded — with no
+// evidence at all, so no later run could ever contradict them.
+test('a lesson must rest on something observed, not on the task text or the agent’s own account', async () => {
+  session.goal = { id: randomUUID(), objective: 'Find a real medium severity vulnerability.', status: 'active' };
+  saveSession(session);
+  const runId = randomUUID();
+  putRecord('run', session.id, { id: runId, sessionId: session.id, state: 'running', goalMode: true, goalId: session.goal.id });
+  recordWorkObservation(session, { runId, itemId: 'attempt-1', command: 'curl -s https://example.test/api/v1/users',
+    name: 'exec_command', kind: 'command_execution', output: 'HTTP 401 for the anonymous role', failed: true, exitCode: 1, status: 'completed' });
+
+  const source = appendEvent(session.id, 'message.user', { text: 'Find a real medium severity vulnerability.' });
+  const job = queueLearningReview(session, { reason: 'explicit', sourceId: source.id });
+  const material = learningMaterial(job).material;
+  const episode = material.find(item => item.type === 'episode');
+  assert.ok(episode?.attempts?.[0]?.id, 'the packet carries the recorded runs to learn from');
+  const goalSource = material.find(item => item.type === 'goal');
+
+  const result = await runLearningJob(job.id, { runReview: async () => ({ tokens: 4000, text: JSON.stringify({ skills: [], profiles: [], lessons: [
+    // The shape that filled memory: grounded only in the task's own wording.
+    { kind: 'decision', statement: 'When the objective names medium severity, a medium finding satisfies completion.',
+      rationale: 'The objective says so.', evidence: [], sourceIds: [goalSource.sourceId] },
+    // Grounded in a command that actually ran.
+    { kind: 'hypothesis', statement: 'The users endpoint answered HTTP 401 for the anonymous role, so it is not reachable unauthenticated.',
+      rationale: 'The recorded request returned 401.', evidence: [], sourceIds: [episode.attempts[0].id] },
+  ] }) }) });
+  assert.equal(result.state, 'completed');
+  assert.equal(result.result.lessonIds.length, 1, 'only the observed lesson is stored');
+  assert.deepEqual(result.outputDiagnostics.rejected, { lessons: { no_observation: 1 } });
+  const stored = listRecords('memory').map(r => r.data ?? r).filter(r => r.provenance?.kind === 'learning');
+  assert.equal(stored.length, 1);
+  assert.match(stored[0].statement, /HTTP 401/);
+  assert.ok(stored[0].provenance.sourceIds.includes(episode.sourceId), 'the lesson keeps the run it came from');
+});
+
+test('a review queued by work cannot learn from the task text, and having nothing observed is no change rather than a failure', async () => {
+  recordRun('work-triggered');
+  const source = appendEvent(session.id, 'message.user', { text: 'Find a real medium severity vulnerability.' });
+  const restated = { kind: 'decision', statement: 'When the objective names medium severity, a medium finding satisfies completion.',
+    rationale: 'The message says so.', evidence: [], sourceIds: [source.id] };
+  // Queued because work happened: the first message is the task, not a lesson.
+  const job = queueLearningReview(session, { reason: 'recorded_lesson', sourceId: source.id });
+  const result = await runLearningJob(job.id, { runReview: async () => ({ tokens: 4000, text: JSON.stringify({ lessons: [restated], skills: [], profiles: [] }) }) });
+  assert.equal(result.state, 'completed', 'a reviewer with nothing observed to learn from has not failed');
+  assert.equal(result.error, undefined); assert.equal(result.result.noChange, true);
+  assert.deepEqual(result.outputDiagnostics.rejected, { lessons: { no_observation: 1 } }, 'the dropped proposal is still on the receipt');
+  assert.equal(listRecords('memory').length, 0);
+
+  // The owner correcting the agent is neither observation nor the agent's own
+  // opinion: a review queued for those words may rest a lesson on them.
+  const correction = appendEvent(session.id, 'message.user', { text: 'No. Rate limiting on the login form is out of scope here; never report it.' });
+  const corrected = queueLearningReview(session, { reason: 'user_correction', sourceId: correction.id });
+  const kept = await runLearningJob(corrected.id, { runReview: async () => ({ tokens: 4000, text: JSON.stringify({ skills: [], profiles: [], lessons: [
+    { kind: 'decision', statement: 'Rate limiting on the login form is out of scope for this program and is never reported.',
+      rationale: 'The owner said so directly.', evidence: [], sourceIds: [correction.id] }] }) }) });
+  assert.equal(kept.state, 'completed'); assert.equal(kept.result.lessonIds.length, 1);
+  assert.match(getRecord('memory', kept.result.lessonIds[0]).statement, /out of scope/);
 });
