@@ -26,9 +26,13 @@ export function delegationTokenLines(session, usage) {
     // should be planning and judging, so a brain share near or above the HANDS
     // means the supervisor is doing the executor's job — the expensive way,
     // since each of its calls resends the whole thread.
+    // The executor's count is read from the workers' own records for the final
+    // summary; while a goal is still running only the brain's is known.
     ...(usage.handsOn && (usage.handsOn.supervisor || usage.handsOn.delegated)
-      ? [`HANDS-ON CALLS: BRAIN ${usage.handsOn.supervisor.toLocaleString()} · HANDS ${usage.handsOn.delegated.toLocaleString()}`
-        + ` · ${Math.round(100 * usage.handsOn.supervisor / (usage.handsOn.supervisor + usage.handsOn.delegated))}% done by the brain`]
+      ? [Number.isSafeInteger(usage.handsOn.delegated)
+        ? `HANDS-ON CALLS: BRAIN ${usage.handsOn.supervisor.toLocaleString()} · HANDS ${usage.handsOn.delegated.toLocaleString()}`
+          + ` · ${Math.round(100 * usage.handsOn.supervisor / (usage.handsOn.supervisor + usage.handsOn.delegated))}% done by the brain`
+        : `HANDS-ON CALLS: BRAIN ${usage.handsOn.supervisor.toLocaleString()}`]
       : []),
   ];
 }

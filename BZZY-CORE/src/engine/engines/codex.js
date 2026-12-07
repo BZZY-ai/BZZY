@@ -38,6 +38,37 @@ import { ModelRequestGuard } from '../model-request-guard.js';
 
 export { codexHome } from '../auth.js';
 
+// Fresh tokens: input the provider actually had to read, plus output. Codex
+// resends the whole thread on every request, so a long-lived thread reports
+// cumulative input that is almost entirely cache: a measured delegate goal read
+// 581M for its supervisor against 177M delegated while the fresh tokens behind
+// them were 5.2M and 4.65M.
+//
+// The backend's counters are per thread and a goal can run through many of
+// them (that supervisor used nine), so the per-thread figure cannot be shown as
+// the goal's. This keeps a session total the way `tokens` is kept across
+// rotations: each report adds only the increase on its own thread.
+//
+// What cannot be measured is counted rather than guessed. `freshGaps` rises
+// whenever an interval is lost for good: a thread that was already running
+// before this counter existed, or one that ended while its last reports omitted
+// the cached share. A reader compares the gap count it started with to the
+// current one, so a figure is shown only for a span measured end to end.
+export function freshUsage(prior, threadRef, detail, input) {
+  const whole = value => Number.isSafeInteger(value) && value >= 0;
+  const sameThread = prior?.inputThreadRef === threadRef;
+  let gaps = whole(prior?.freshGaps) ? prior.freshGaps : 0;
+  if (!sameThread && prior?.freshPending) gaps++;
+  const cached = detail?.cachedInputTokens, output = detail?.outputTokens ?? 0;
+  if (!whole(input) || !whole(cached) || cached > input || !whole(output)) {
+    return { freshGaps: gaps, freshPending: true, ...(sameThread ? {} : { threadFreshTokens: undefined }) };
+  }
+  const threadFresh = input - cached + output;
+  let before = sameThread && whole(prior.threadFreshTokens) ? prior.threadFreshTokens : 0;
+  if (sameThread && prior.inputTokens > 0 && !whole(prior.threadFreshTokens) && !prior.freshPending) { gaps++; before = threadFresh; }
+  return { cachedInputTokens: cached, threadFreshTokens: threadFresh, freshGaps: gaps, freshPending: false,
+    freshTokens: (whole(prior?.freshTokens) ? prior.freshTokens : 0) + Math.max(0, threadFresh - before) };
+}
 export function rotateNativeThread(session) {
   if (session.engineThreadId) {
     // A fresh native goal counts from zero. Preserve all prior consumption so
@@ -791,14 +822,7 @@ export class CodexEngine {
       this.session.usage = { ...(this.session.usage || {}), ...(input != null ? { inputTokens: input, inputThreadRef: usageThreadRef } : {}),
         ...(lastInput > 0 ? { lastRequestInputTokens: lastInput } : {}),
         ...(Number.isSafeInteger(detail?.outputTokens) && detail.outputTokens >= 0 ? { outputTokens: detail.outputTokens } : {}),
-        // Retain the cached share of that input. Codex resends the whole thread
-        // on every request, so a supervisor's cumulative token count is almost
-        // entirely cache: a measured delegate goal reported 581M supervisor
-        // against 177M delegated, while the fresh tokens behind them were
-        // 5.2M and 4.65M. Without this the two can only be compared on a
-        // number that mostly counts re-sent context.
-        ...(Number.isSafeInteger(detail?.cachedInputTokens) && detail.cachedInputTokens >= 0 && input != null && detail.cachedInputTokens <= input
-          ? { cachedInputTokens: detail.cachedInputTokens } : {}),
+        ...freshUsage(this.session.usage, usageThreadRef, detail, input),
         tokens: (this.session.engineTokenOffset || 0) + (params.tokenUsage?.total?.totalTokens || 0), available: true, source: 'backend-reported' };
       observeRunUsage(this.session, this.options.toolHost?.context?.runId);
       this.ui.event('usage.updated', { provider: this.session.provider, model: this.session.model, ...this.session.usage, detail: params.tokenUsage?.total || null,
@@ -1131,6 +1155,8 @@ export class CodexEngine {
   async steer(text) {
     const turnId = [...this.activeTurns][0];
     if (!turnId) throw new Error('No active turn to steer.');
+    // The model cannot read a steer while it is blocked inside a wait.
+    try { this.options.toolHost?.interruptWaits?.(); } catch { /* Steering proceeds regardless. */ }
     this.userSteerInFlight = true;
     try { return await this.rpc.request('turn/steer', { threadId: this.threadId, expectedTurnId: turnId, input: [{ type: 'text', text, text_elements: [] }] }); }
     finally { this.userSteerInFlight = false; }

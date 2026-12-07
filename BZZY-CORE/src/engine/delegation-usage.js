@@ -69,66 +69,116 @@ export const assignmentBudgetUsage = job => currentAssignmentUsage(job).chargedT
 // the supervisor protocol says so in the strongest terms it can. A measured goal
 // ignored it 2,652 times: the brain ran 2,236 shell commands and 402 edits
 // itself, 52.9% of all hands-on calls, more than nineteen executors combined.
-// A prompt is not a boundary, so Core counts the work instead.
+// A prompt is not a boundary, so Core counts the work.
 //
 // Tokens were the wrong meter (99.3% of them are resent cache). What costs money
-// is the brain's tool round-trips: Codex sends a fresh request carrying the whole
-// thread for every one, so cost grows with calls AND with thread length. 2,652 of
-// them at ultra effort spent a month's plan allowance in a night.
+// is the brain's tool round-trips: the backend sends a fresh request carrying
+// the whole thread for every one, so cost grows with calls AND with thread
+// length.
 //
-// Supervision is free: only work an executor could have done is counted, never
-// checkpoints, evidence reads, assignments or knowledge tools. The allowance
-// refills whenever an assignment is reviewed, so delegating is what earns the
-// right to work directly, and a goal that delegates normally never reaches it.
-const handsOnTools = new Set(['shell', 'edit', 'web']);
-export const handsOnDefaults = { allowance: 25, refill: 25 };
-const handsOnPolicy = session => {
-  const configured = session?.goal?.workerBudgetPolicy || {};
-  const value = (key, fallback) => Number.isSafeInteger(configured[key]) && configured[key] > 0 ? configured[key] : fallback;
-  return { allowance: value('supervisorHandsOnAllowance', handsOnDefaults.allowance),
-    refill: value('supervisorHandsOnRefill', handsOnDefaults.refill) };
+// Only work an executor could have done is counted: commands, file changes and
+// web requests the backend runs natively. Core's own tools (checkpoints,
+// evidence reads, assignments, reviews, knowledge) are supervision and never
+// are. The names differ by backend, so both vocabularies are listed.
+const handsOnTools = new Set(['shell', 'edit', 'web', 'bash', 'write', 'multiedit', 'notebookedit', 'webfetch', 'websearch']);
+const isHandsOnTool = name => typeof name === 'string' && handsOnTools.has(name.toLowerCase());
+// The process running a session knows what that session is. An event's
+// actorRole cannot be used here: the UI attaches it after this point, so it is
+// absent on every production event (which is how the first version of this
+// meter counted nothing outside its own unit test).
+const isDelegateSupervisor = session => session?.mode === 'delegate' && Boolean(session.goal)
+  && !session.parentSessionId && !session.role && !session.assignmentId;
+// A goal admitted before this rule existed carries a pinned policy without the
+// field and is only observed, never paused. 0 is the owner's explicit choice of
+// the same thing.
+const handsOnAllowance = session => {
+  const value = session?.goal?.workerBudgetPolicy?.supervisorHandsOnAllowance;
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
 };
 export function handsOnState(session) {
-  const goal = session?.goal;
-  if (!goal) return null;
-  const { allowance, refill } = handsOnPolicy(session);
-  const state = goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
-  return { ...state, allowance, refill, exceeded: state.sinceAssignment > (state.budget ?? allowance) };
+  if (!isDelegateSupervisor(session)) return null;
+  const state = session.goal.handsOn || {}, allowance = handsOnAllowance(session);
+  const supervisor = count(state.supervisor) || 0, sinceReview = count(state.sinceReview) || 0;
+  return { supervisor, sinceReview, allowance, noticeAt: Math.ceil(allowance * 0.6), hardLimit: allowance * 4,
+    exceeded: allowance > 0 && sinceReview > allowance, hardExceeded: allowance > 0 && sinceReview > allowance * 4 };
 }
-// Called for every recorded tool event. Returns the updated state without
-// saving: the session is persisted by its normal lifecycle.
+// Called for every recorded tool event of the running session. The count lives
+// on the goal and is saved with it by the session's normal lifecycle.
 export function observeHandsOnTool(session, data) {
-  if (session?.mode !== 'delegate' || !session.goal || !handsOnTools.has(data?.name)) return null;
-  const role = data.actorRole;
-  if (!['main', 'worker', 'subagent'].includes(role)) return null;
-  const { allowance } = handsOnPolicy(session);
-  const state = session.goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
-  if (role === 'main') { state.supervisor++; state.sinceAssignment++; } else state.delegated++;
-  state.budget ??= allowance;
-  session.goal.handsOn = state;
+  if (!isDelegateSupervisor(session) || !isHandsOnTool(data?.name)) return null;
+  const state = session.goal.handsOn || {};
+  session.goal.handsOn = { supervisor: (count(state.supervisor) || 0) + 1, sinceReview: (count(state.sinceReview) || 0) + 1 };
   return handsOnState(session);
 }
-// A reviewed assignment restores the allowance. Delegation is the only thing
-// that does, which is the incentive the prompt alone could not create.
+// Reviewing an assignment, and every newly authorized run, restores the
+// allowance. Delegating is what earns the right to work directly, and resuming
+// after this limit can never pause again at once. The goal total is kept.
 export function refillHandsOn(session) {
-  if (session?.mode !== 'delegate' || !session.goal) return null;
-  const { allowance, refill } = handsOnPolicy(session);
-  const state = session.goal.handsOn || { supervisor: 0, delegated: 0, sinceAssignment: 0, budget: allowance };
-  state.sinceAssignment = 0; state.budget = refill;
-  session.goal.handsOn = state;
+  if (!isDelegateSupervisor(session)) return null;
+  session.goal.handsOn = { supervisor: count(session.goal.handsOn?.supervisor) || 0, sinceReview: 0 };
   return handsOnState(session);
+}
+// Whether Core should stop the supervisor now.
+//   - Never while a worker is running: stopping the supervisor cancels it.
+//   - Nothing running and nothing awaiting review: the brain is simply doing
+//     the executor's work, and the allowance is the limit.
+//   - A finished assignment is awaiting review: reviewing it refills the
+//     allowance, so the worker's completion must not itself trip the stop.
+//     Leaving one unreviewed is not a way around the limit, though; four times
+//     the allowance stops the run regardless.
+export function handsOnStop(session) {
+  const state = handsOnState(session);
+  if (!state?.exceeded) return false;
+  const open = database().prepare(`SELECT
+      COUNT(*) FILTER (WHERE json_extract(r.data,'$.state') IN ('starting','running')) AS active,
+      COUNT(*) FILTER (WHERE json_extract(a.data,'$.closure')='open' AND COALESCE(json_extract(r.data,'$.state'),'') NOT IN ('starting','running')) AS unreviewed
+    FROM records a LEFT JOIN records r ON r.kind='round' AND r.id=a.id || ':' || json_extract(a.data,'$.currentRound')
+    WHERE a.kind='assignment' AND ${assignmentFilter(session, 'a.data')}`).get(...assignmentParameters(session));
+  if (open.active) return false;
+  return open.unreviewed ? state.hardExceeded : true;
+}
+// What the supervisor is told at its next Core tool call once it has used most
+// of the allowance. A limit the model cannot see is only a tripwire; this is
+// what lets it comply before the stop.
+export function handsOnNotice(session) {
+  const state = handsOnState(session);
+  if (!state?.allowance || state.sinceReview < state.noticeAt) return null;
+  return { directCalls: state.sinceReview, allowance: state.allowance,
+    message: `You have run ${state.sinceReview} commands or edits yourself since your last reviewed assignment. In Delegate the executor does that work: `
+      + `assign the remaining execution with delegate, wait for it with wait_assignment, then review it. Core pauses this goal after ${state.allowance} direct calls `
+      + 'when no assignment is running or awaiting your review; reviewing an assignment restores the allowance.' };
+}
+// Executable calls made by this goal's workers, read from their own event
+// streams. Computed for the final summary only, never on the control tick.
+function delegatedHandsOn(workerSessionIds) {
+  const ids = [...new Set(workerSessionIds.filter(id => typeof id === 'string' && id))];
+  if (!ids.length) return 0;
+  return database().prepare(`SELECT COUNT(*) AS calls FROM events WHERE session_id IN (SELECT value FROM json_each(?)) AND type='tool'
+    AND lower(json_extract(data,'$.name')) IN (SELECT value FROM json_each(?))`).get(JSON.stringify(ids), JSON.stringify([...handsOnTools])).calls;
 }
 // Fresh tokens: the input a provider actually had to read, plus output. A
 // backend that resends the whole thread each request reports cumulative input
 // that is overwhelmingly cache, so comparing a long-lived supervisor thread
 // against short worker threads on raw totals says more about thread length
-// than about work done. Null whenever the backend did not report the cached
-// share: an unknown split stays unknown and is never guessed at.
-export function freshTokens(value) {
-  const input = count(value?.inputTokens), cached = count(value?.cachedInputTokens), output = count(value?.outputTokens);
-  if (input == null || cached == null || cached > input) return null;
-  return input - cached + (output ?? 0);
+// than about work done. The engine keeps a session total across threads
+// (freshUsage in engines/codex.js) together with a count of the intervals it
+// could not measure. A figure is returned only for a span measured end to end:
+// null whenever the split was never reported, a gap opened since `baseline`, or
+// the latest report is still unmeasured. Unknown stays unknown.
+export function freshTokens(value, baseline = { tokens: 0, gaps: 0 }) {
+  // No model request at all is a known zero, not an unknown split: an
+  // assignment that never started must not make the whole goal's figure unknown.
+  if (count(value?.tokens) === 0 && value.available === true) return 0;
+  const total = count(value?.freshTokens), base = count(baseline?.tokens), gaps = count(baseline?.gaps);
+  if (total == null || base == null || gaps == null || value.freshPending || (count(value.freshGaps) ?? 0) !== gaps || total < base) return null;
+  return total - base;
 }
+// A supervisor's figure is the session total since its goal began. The baseline
+// is recorded when the goal's first run starts (controller.js); a goal that was
+// already under way when the counter appeared has none and reports null.
+export const supervisorFreshTokens = session => session?.goal
+  ? freshTokens(session.usage, { tokens: session.goal.supervisorFreshBase, gaps: session.goal.supervisorFreshGaps })
+  : freshTokens(session?.usage);
 const addFresh = (total, value) => { const fresh = freshTokens(value); return fresh == null || total == null ? null : total + fresh; };
 export function supervisorTokens(session) {
   const attributed = supervisorAccounting(session);
@@ -142,10 +192,10 @@ export function supervisorTokens(session) {
   const live = base == null ? 0 : Math.max(0, (usage?.tokens || 0) - base);
   return Math.max(own, live);
 }
-export function delegationUsage(session) {
+export function delegationUsage(session, { toolCounts = false } = {}) {
   // Extract only telemetry. Full reports can become large during an hours-long
   // assessment and must not be parsed again on every budget/watchdog tick.
-  const rows = database().prepare(`SELECT a.id, json_extract(a.data,'$.selection.provider') AS provider,
+  const rows = database().prepare(`SELECT a.id, json_extract(a.data,'$.workerSessionId') AS workerSessionId, json_extract(a.data,'$.selection.provider') AS provider,
     json_extract(a.data,'$.selection.model') AS model, json_extract(a.data,'$.latestReport.usage') AS reported,
     json_extract(w.data,'$.usage') AS live, json_extract(w.data,'$.elapsedSeconds') AS elapsed,
     json_extract(a.data,'$.contract.limits.tokenBudget') AS allowance, json_extract(r.data,'$.state') AS state,
@@ -187,11 +237,15 @@ export function delegationUsage(session) {
   const totalTokens = (ownTokens || 0) + delegatedTokens, chargedTotalTokens = chargedSupervisorTokens + chargedDelegatedTokens;
   const invalidAggregate = !Number.isSafeInteger(totalTokens) || !Number.isSafeInteger(chargedTotalTokens);
   unboundedUnknown ||= invalidAggregate;
-  const handsOn = handsOnState(session);
-  const supervisorFreshTokens = freshTokens(session.usage);
-  const totalFreshTokens = supervisorFreshTokens == null || delegatedFreshTokens == null ? null : supervisorFreshTokens + delegatedFreshTokens;
+  let handsOn = handsOnState(session);
+  if (handsOn && toolCounts) {
+    try { handsOn = { ...handsOn, delegated: delegatedHandsOn(rows.map(row => row.workerSessionId)) }; }
+    catch { /* The breakdown is a report; it cannot fail the accounting it accompanies. */ }
+  }
+  const ownFreshTokens = supervisorFreshTokens(session);
+  const totalFreshTokens = ownFreshTokens == null || delegatedFreshTokens == null ? null : ownFreshTokens + delegatedFreshTokens;
   return { supervisorTokens: ownTokens, delegatedTokens, totalTokens,
-    supervisorFreshTokens, delegatedFreshTokens, totalFreshTokens,
+    supervisorFreshTokens: ownFreshTokens, delegatedFreshTokens, totalFreshTokens,
     ...(handsOn ? { handsOn } : {}),
     chargedSupervisorTokens, chargedDelegatedTokens, chargedTotalTokens,
     unknownAssignmentCount, unknownSupervisorRuns: ownAccounting?.unknownRuns || 0, unboundedUnknown,

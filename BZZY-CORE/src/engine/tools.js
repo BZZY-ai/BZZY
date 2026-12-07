@@ -38,6 +38,7 @@ import { modelSkillUsageContext, recordModelSkillUse } from './skill-usage.js';
 import { finalValidationReportProtocol, validationDecisionSchema } from './validation-decision.js';
 import { routingToolSpecs, declareWorkUnit, closeWorkUnit, recordRoutingSpecialistRead, recordRoutingSkillRead, assertRoutingCompletion } from './workflow-routing.js';
 import { readKnowledgeSource } from './knowledge-index.js';
+import { handsOnNotice } from './delegation-usage.js';
 import { skillFeedbackToolSpec, submitSkillFeedback } from './skill-feedback.js';
 import { lookupResolutions } from './resolutions.js';
 import { currentBudgetCapsule } from './worker-budget.js';
@@ -153,7 +154,7 @@ export function taskTools(session, { goalMode } = {}) {
   if (session.mode === 'delegate' && goalMode !== false && !['executor', 'reviewer'].includes(session.role)) tools.push(
     spec('delegate', 'Start the required bounded executor assignment before doing routine execution yourself, including small lookups, page retrieval and extraction. You retain strategy and final judgment. Persist a contract; wait efficiently; inspect evidence; accept, follow up or take over. Delegate goals require attempted and reviewed executor work before completion.',
       { requestId: str, objective: str, context: str, inputs: strings, evidence: { type: 'array', items: str, maxItems: 32, description: 'Recorded parent or inspected evidence IDs to share explicitly. Workers can read only these IDs and their own evidence.' }, constraints: strings, acceptanceCriteria: { type: 'array', items: { type: 'string' } }, artifacts: { type: 'array', items: object }, policy: object, limits: object,
-        waitSeconds: { type: 'integer', minimum: 0, maximum: 30, description: 'Wait for the compact report within this call; default 20 seconds. Use 0 to start asynchronously.' } }, ['requestId', 'objective', 'context', 'acceptanceCriteria']),
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 120, description: 'Wait for the compact report within this call; default 20 seconds, up to 120. Use 0 to start asynchronously.' } }, ['requestId', 'objective', 'context', 'acceptanceCriteria']),
   );
   if (subagentsAvailable(session)) tools.push(
     spec('extend_assignment_budget', 'Extend an adaptive specialist allocation after inspecting new progress evidence. Use its current budget revision from assignment_status. Existing spent tokens remain charged; owner/definition/parent ceilings, scope and review headroom are enforced. This starts no work; if the worker stopped, continue its same conversation through followup_assignment. Fixed or unknown-spend finished allocations cannot be extended.',
@@ -166,20 +167,20 @@ export function taskTools(session, { goalMode } = {}) {
     spec('spawn_subagent', 'Invoke an owner-created specialist by name from ordinary chat or an active goal. Use a stable requestId, a bounded objective and explicit context/evidence. Omit limits to use the owner policy initial allocation and renewal behavior; supplied limits are additional hard ceilings for this invocation. Workers run in isolated copies, return claims for your review, cannot spawn more agents and never complete the parent goal. Use waitSeconds 0 to run independent tasks in parallel; wait and inspect their evidence before finalizing your response.',
       { name: str, requestId: { type: 'string', maxLength: 128 }, workUnitId: str, objective: { type: 'string', maxLength: 16000 }, context: { type: 'string', maxLength: 32000 },
         evidence: { type: 'array', items: str, maxItems: 32 }, policy: object, limits: object,
-        waitSeconds: { type: 'integer', minimum: 0, maximum: 30, description: 'Default 0 starts without waiting. Use wait_assignment for results.' } }, ['name', 'requestId', 'objective']),
+        waitSeconds: { type: 'integer', minimum: 0, maximum: 120, description: 'Default 0 starts without waiting. Use wait_assignment for results.' } }, ['name', 'requestId', 'objective']),
     spec('list_subagent_runs', 'List this conversation’s specialist invocation history and compact results, including earlier chat turns.',
       { offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }),
   );
   if (subagentsAvailable(session) || session.mode === 'delegate' && goalMode !== false && !['executor', 'reviewer'].includes(session.role)) tools.push(
     spec('list_assignments', 'List a bounded page of assignment IDs and compact statuses for this objective. Full reports are available through their reportArtifactId and read_artifact.', { offset: { type: 'integer', minimum: 0 }, limit: { type: 'integer', minimum: 1, maximum: 20 } }),
     spec('assignment_status', 'Read a saved assignment report without invoking a model.', { id: str }, ['id']),
-    spec('wait_assignment', 'Wait up to 30 seconds for a specific assignment round. Wait timeout never cancels the worker.', { id: str, round: { type: 'integer', minimum: 1 }, timeoutSeconds: { type: 'integer', minimum: 0, maximum: 30 } }, ['id']),
+    spec('wait_assignment', 'Wait for a specific assignment round to finish: up to 120 seconds, which is also the default. Returns as soon as the round ends, so one call usually suffices; prefer it to working on the same task yourself. A timeout never cancels the worker.', { id: str, round: { type: 'integer', minimum: 1 }, timeoutSeconds: { type: 'integer', minimum: 0, maximum: 120 } }, ['id']),
     spec('followup_assignment', 'Send a focused follow-up in the same worker conversation; preserve boundaries and full round history. Return the compact result after waiting, without a separate status call.', { id: str, requestId: str, feedback: str, objective: str,
       contextRequestId: str, expectedContextRevision: { type: 'integer', minimum: 1 },
       contextAnswers: { type: 'array', minItems: 1, maxItems: 6, items: { type: 'object', additionalProperties: false,
         properties: { questionId: str, text: { type: 'string', maxLength: 2000 }, evidence: { type: 'array', items: str, maxItems: 16 } }, required: ['questionId', 'text'] } },
       evidence: { type: 'array', items: str, maxItems: 32, description: 'Additional recorded evidence IDs to share. Existing selected evidence remains available; at most 32 distinct IDs per assignment.' },
-      waitSeconds: { type: 'integer', minimum: 0, maximum: 30, description: 'Default 20 seconds; 0 starts asynchronously.' } }, ['id', 'requestId', 'feedback', 'objective']),
+      waitSeconds: { type: 'integer', minimum: 0, maximum: 120, description: 'Default 20 seconds, up to 120; 0 starts asynchronously.' } }, ['id', 'requestId', 'feedback', 'objective']),
     spec('review_assignment', 'Close a finished assignment as accepted/inconclusive/abandoned. Acceptance requires evidence IDs opened with read_artifact. A failed assignment alone cannot complete or block the parent goal.',
       { id: str, outcome: { type: 'string', enum: ['accepted', 'inconclusive', 'abandoned'] }, rationale: str, evidence: strings }, ['id', 'outcome', 'rationale']),
     spec('answer_assignment_context', 'Answer the exact outstanding worker questions without starting execution, or explicitly decline unavailable context with a rationale. Declined context cannot authorize accepting that assignment. Use followup_assignment only when ready to run the same worker again.',
@@ -209,8 +210,16 @@ export function taskTools(session, { goalMode } = {}) {
   ]);
   return session.role === 'reviewer' ? tools.filter(t => !['remember', 'recall', 'issue', 'http_request'].includes(t.name)) : tools;
 }
+// Results whose size is part of their contract; nothing is appended to these.
+const byteBoundedResults = new Set(['get_task_state', 'read_task_state_details', 'search_knowledge', 'read_knowledge_source',
+  'read_session_memory', 'expand_session_memory', 'read_artifact', 'read_skill', 'read_investigation']);
 export class ToolHost {
   constructor(session, ui, context = {}) { this.session = session; this.ui = ui; this.context = context; this.token = randomUUID(); this.nonce = randomUUID(); this.mailboxAbort = new AbortController(); }
+  // Assignment waits can block for two minutes. They end at once when the run
+  // is stopping, and when the owner sends input (the engine calls
+  // interruptWaits before it steers), so neither ever sits behind a wait.
+  waitSignal() { this.waitAbort ||= new AbortController(); return this.context.signal ? AbortSignal.any([this.context.signal, this.waitAbort.signal]) : this.waitAbort.signal; }
+  interruptWaits() { this.waitAbort?.abort(); this.waitAbort = new AbortController(); }
   async open() {
     const dir = path.join(home(), 'runtime'); privateDir(dir);
     this.socket = path.join(dir, `${this.session.id.slice(0, 8)}-${randomUUID().slice(0, 8)}.sock`);
@@ -246,7 +255,7 @@ export class ToolHost {
     return this;
   }
   async close() {
-    this.mailboxAbort.abort();
+    this.mailboxAbort.abort(); this.waitAbort?.abort();
     this.projectReader?.close(); this.projectReader = null;
     for (const socket of this.connections || []) socket.destroy();
     if (this.server) await new Promise(resolve => this.server.close(resolve));
@@ -281,6 +290,16 @@ export class ToolHost {
       try {
         const capsule = currentBudgetCapsule(this.session, this.context);
         if (capsule.budget.softReached) result = { ...result, budgetNotice: capsule };
+      } catch { /* An optional reminder cannot replace the actual tool result. */ }
+    }
+    // A Delegate supervisor nearing its own hands-on allowance is told so at the
+    // tool boundary, the same way a worker learns about its budget, so it can
+    // delegate before Core has to stop it. Readers with a fixed byte contract
+    // are left exactly as they are.
+    if (!this.session.assignmentId && !byteBoundedResults.has(name) && result && typeof result === 'object' && !Array.isArray(result)) {
+      try {
+        const notice = handsOnNotice(this.session);
+        if (notice) result = { ...result, handsOnNotice: notice };
       } catch { /* An optional reminder cannot replace the actual tool result. */ }
     }
     try { recordDiagnosticTool(this.session, this.context, { name, callId, started, result }); }
@@ -350,7 +369,7 @@ export class ToolHost {
       for (const id of input.evidence || []) authorizedArtifact(session, id);
       const job = spawnSubagent(session, input, this.context);
       const d = await import('./delegation.js');
-      const waited = compactAssignmentWait(await d.waitAssignment(session.id, job.id, input.waitSeconds ?? 0, job.currentRound));
+      const waited = compactAssignmentWait(await d.waitAssignment(session.id, job.id, input.waitSeconds ?? 0, job.currentRound, { signal: this.waitSignal() }));
       return { ...compactAssignmentStatus(d.assignmentStatus(job.id)), ...waited, name: job.subagentDefinition.name, definitionVersion: job.subagentDefinition.version,
         next: waited.terminal ? 'Inspect decisive evidence with read_artifact, then review_assignment.' : 'wait_assignment' };
     }
@@ -464,7 +483,7 @@ export class ToolHost {
       const sharedEvidence = [...new Set(input.evidence || [])];
       for (const id of sharedEvidence) authorizedArtifact(session, id);
       const job = d.startAssignment(session, assignmentInput, { sharedEvidence });
-      const waited = compactAssignmentWait(await d.waitAssignment(session.id, job.id, waitSeconds, job.currentRound));
+      const waited = compactAssignmentWait(await d.waitAssignment(session.id, job.id, waitSeconds, job.currentRound, { signal: this.waitSignal() }));
       return { ...compactAssignmentStatus(d.assignmentStatus(job.id)), ...waited, state: waited.round.state, sharedEvidence, next: waited.terminal ? 'Inspect decisive evidence with read_artifact, then review_assignment.' : 'wait_assignment' };
     }
     if (name === 'list_assignments') {
@@ -475,7 +494,7 @@ export class ToolHost {
     const job = d.assignmentStatus(input.id);
     if (job.parentSessionId !== session.id) throw new Error('Assignment belongs to another task.');
     if (name === 'assignment_status') return compactAssignmentStatus(job);
-    if (name === 'wait_assignment') return compactAssignmentWait(await d.waitAssignment(session.id, input.id, input.timeoutSeconds, input.round));
+    if (name === 'wait_assignment') return compactAssignmentWait(await d.waitAssignment(session.id, input.id, input.timeoutSeconds, input.round, { signal: this.waitSignal() }));
     if (name === 'followup_assignment') {
       if (!job.subagentDefinition && (this.context.goalMode === false || session.mode !== 'delegate')) throw new Error('Delegate assignments can continue only during an explicit Delegate goal execution.');
       const waitSeconds = assignmentWaitSeconds(input.waitSeconds), { waitSeconds: ignoredWait, ...assignmentInput } = input;
@@ -486,7 +505,7 @@ export class ToolHost {
       for (const id of sharedEvidence || []) authorizedArtifact(session, id);
       const started = job.subagentDefinition ? followupSubagent(session, input.id, assignmentInput, { ...this.context, sharedEvidence })
         : d.followupAssignment(session, input.id, assignmentInput, { sharedEvidence });
-      return compactAssignmentWait(await d.waitAssignment(session.id, started.id, waitSeconds, started.round));
+      return compactAssignmentWait(await d.waitAssignment(session.id, started.id, waitSeconds, started.round, { signal: this.waitSignal() }));
     }
     if (name === 'review_assignment') {
       const review = d.reviewAssignment(session, input.id, input);
@@ -512,7 +531,7 @@ function authorizedArtifact(session, id) {
 }
 
 function assignmentWaitSeconds(value = 20) {
-  if (!Number.isSafeInteger(value) || value < 0 || value > 30) throw new Error('waitSeconds must be an integer from 0 to 30.');
+  if (!Number.isSafeInteger(value) || value < 0 || value > 120) throw new Error('waitSeconds must be an integer from 0 to 120.');
   return value;
 }
 export function bridgeRequest(socketPath, token, request) {

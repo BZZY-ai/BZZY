@@ -39,30 +39,79 @@ so comparing those totals compares thread length more than work done: a
 measured delegate goal reported 581M for BRAIN against 177M for HANDS, while
 the new tokens behind them were 5.20M and 4.65M. The summary therefore also
 reports `NEW TOKENS (excludes resent context)`, and `delegationUsage` exposes
-`supervisorFreshTokens`, `delegatedFreshTokens` and `totalFreshTokens`, each
-null when the backend did not report which share of its input was cached. An
-unreported split stays unknown rather than counting resent context as work.
+`supervisorFreshTokens`, `delegatedFreshTokens` and `totalFreshTokens`.
+
+The backend counts per thread and a goal can run through many threads (that
+supervisor used nine), so the engine keeps a session total across them the way
+the token total is kept, adding only each report's increase on its own thread.
+What cannot be measured is counted rather than guessed: `freshGaps` rises when
+a thread was already running before the counter existed, or ended while its
+last reports omitted the cached share. A figure is shown only for a span
+measured end to end. It is null when the backend never reported the split, when
+a gap opened during the goal, while the latest report is unmeasured, and for a
+goal that was already under way when counting began. An assignment that never
+made a model request counts as zero rather than unknown.
+
 Request count, not token total, is what a per-request provider quota spends:
 the same goal made 3,488 BRAIN requests against 909 HANDS requests.
 
-That goal also shows why the protocol above is not sufficient on its own. It
+### What Core enforces in Delegate
+
+That goal also shows why the protocol is not sufficient on its own. It
 instructs BRAIN to delegate routine execution, and BRAIN still ran 2,236 shell
 commands and 402 edits itself: 52.9% of every hands-on call in the goal, more
-than its nineteen executors combined. A prompt is not a boundary, so Core meters
-the work. Executable supervisor calls (`shell`, `edit`, `web`) are counted
-against an allowance; supervision is never counted, including checkpoints,
-evidence reads, assignments, reviews and knowledge tools. Worker calls are
-counted for the breakdown but never spend the allowance.
+than its nineteen executors combined. A prompt is not a boundary, so Core
+counts the work. Only what an executor could have done is counted: commands,
+file changes and web requests that the backend runs natively (`shell`, `edit`,
+`web`, and the Claude backend's `Bash`, `Edit`, `Write`, `MultiEdit`,
+`NotebookEdit`, `WebFetch`, `WebSearch`). Core's own tools are supervision and
+are never counted, including checkpoints, evidence reads, assignments, reviews
+and knowledge tools. A worker's calls never spend its supervisor's allowance.
 
-Reviewing an assignment refills it, whatever the outcome, so delegating is what
-earns the right to work directly and a worker that failed can still be taken
-over. Each authorized run also starts fresh, so resuming never pauses again
-immediately. Exceeding the allowance with no assignment outstanding pauses the
-goal as `supervisor_hands_on_limit`, which reports as stalled; the goal, its
-evidence and its budgets are retained, exactly as other bounded stops behave.
-`workerBudgetPolicy.supervisorHandsOnAllowance` and `supervisorHandsOnRefill`
-tune it, and `delegationUsage().handsOn` plus the summary's `HANDS-ON CALLS`
-line report who actually did the executable work. Solo sessions are unaffected.
+The count is taken from the tool events of the supervisor's own run. It does
+not depend on the actor fields a client attaches to events for display; a
+first version did, and counted nothing outside its unit test.
+
+- **Allowance.** `supervisorHandsOnAllowance` in the worker budget settings
+  (default 25, 0 to 100000) is how many such calls BRAIN may make between
+  reviewed assignments. `0` keeps the count and the report and never pauses.
+  It is pinned to a goal with the rest of that policy when the goal is created.
+  A goal admitted before this rule has no such field and is only observed, so
+  an update never applies a new stop to a goal that started without it; the
+  existing owner action that applies current settings to a paused goal opts it
+  in.
+- **Notice.** From 60% of the allowance, Core appends a `handsOnNotice` to
+  BRAIN's Core tool results, the way a worker learns about its budget, so the
+  model can delegate before it is stopped. Readers whose size is part of their
+  contract (`get_task_state`, searches, artifact and source readers) are never
+  extended.
+- **Refill.** Reviewing an assignment restores the allowance whatever the
+  outcome, so delegating is what earns the right to work directly and a worker
+  that failed can still be taken over. Each authorized run also starts fresh,
+  so resuming never pauses again at once. The goal's total is kept.
+- **Stop.** Past the allowance, Core pauses the goal as
+  `supervisor_hands_on_limit`, which reports as stalled; the goal, its evidence
+  and its budgets are retained like any other bounded stop. It never fires
+  while a worker is running, because stopping the supervisor cancels it, and
+  not while a finished assignment awaits review, because reviewing it refills
+  the allowance. Leaving one unreviewed is not a way around the limit: four
+  times the allowance stops the run regardless.
+
+`delegationUsage().handsOn` reports the count, and the final summary's
+`HANDS-ON CALLS` line names who did the executable work; the executors' share
+is read from their own records once, for that summary, never on the control
+tick. Solo sessions are unaffected.
+
+A supervisor's wait is itself a model request that resends its thread. Workers
+on that goal ran 270 to 490 seconds while `wait_assignment` could last 30, so
+waiting for one cost nine to sixteen requests and running the commands itself
+was the cheapest thing a waiting supervisor could do. `wait_assignment` now
+blocks up to 120 seconds (also its default), as long as `http_request` already
+does, and `delegate`, `followup_assignment` and `spawn_subagent` accept the
+same maximum for their inline wait. A wait returns as soon as the round ends,
+when the run is stopping, and when the owner sends input, so neither a stop nor
+steering waits behind it. Changing these tool schemas rotates an existing
+session's native thread once, as any tool-schema change does.
 
 HANDS can report `finish_assignment` with `status: needs_context` and explicit
 questions. Core records an idempotent request pinned to assignment, round and

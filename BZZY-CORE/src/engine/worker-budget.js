@@ -5,9 +5,16 @@ import { loadSession, lockFile } from './store.js';
 import { database, getRecord, putRecord, transaction, appendEvent, digest, now } from './database.js';
 import { currentAssignmentUsage, delegationUsage, assignmentFilter, assignmentParameters } from './delegation-usage.js';
 
+// supervisorHandsOnAllowance: how many commands or edits a Delegate supervisor
+// may run itself between reviewed assignments before Core pauses the goal
+// (delegation-usage.js). 0 keeps the count and the report but never pauses.
 const defaults = { version: 1, revision: 0, mode: 'adaptive', initialTokenBudget: 20000, initialRuntimeSeconds: 300,
-  maxTokenBudget: null, maxRuntimeSeconds: null, reportReserveTokens: 2000, supervisorReserveTokens: 2000 };
+  maxTokenBudget: null, maxRuntimeSeconds: null, reportReserveTokens: 2000, supervisorReserveTokens: 2000, supervisorHandsOnAllowance: 25 };
 const fields = Object.keys(defaults).filter(key => !['version', 'revision'].includes(key));
+// Added after policies were already saved and pinned. Saved settings without it
+// take the default; a policy pinned to an existing goal stays without it, so an
+// update never applies a new stop to a goal that was admitted before the rule.
+const laterFields = new Set(['supervisorHandsOnAllowance']);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
 const fail = (message = 'Agent execution settings are unavailable. Check private Core configuration.', code = 'WORKER_BUDGET_INVALID') => { throw Object.assign(new Error(message), { code }); };
 function configuration() {
@@ -33,6 +40,8 @@ function validated(input, base = defaults) {
   for (const [key, maximum] of [['maxTokenBudget', 20000000], ['maxRuntimeSeconds', 604800]]) {
     if (result[key] !== null && (!Number.isSafeInteger(result[key]) || result[key] < 1 || result[key] > maximum)) fail();
   }
+  if (result.supervisorHandsOnAllowance !== undefined
+    && (!Number.isSafeInteger(result.supervisorHandsOnAllowance) || result.supervisorHandsOnAllowance < 0 || result.supervisorHandsOnAllowance > 100000)) fail();
   if (result.maxTokenBudget !== null && result.maxTokenBudget < result.initialTokenBudget
     || result.maxRuntimeSeconds !== null && result.maxRuntimeSeconds < result.initialRuntimeSeconds) fail('A hard maximum must cover the initial allocation.');
   return result;
@@ -42,7 +51,8 @@ export function getWorkerBudgetSettings() {
   if (stored === undefined) return { ...defaults };
   if (!plain(stored) || stored.version !== 1 || !Number.isSafeInteger(stored.revision) || stored.revision < 1
     || Object.keys(stored).some(key => !Object.keys(defaults).includes(key))) fail();
-  return validated(Object.fromEntries(fields.map(key => [key, stored[key]])), { version: 1, revision: stored.revision });
+  return validated(Object.fromEntries(fields.map(key => [key, stored[key] === undefined && laterFields.has(key) ? defaults[key] : stored[key]])),
+    { version: 1, revision: stored.revision });
 }
 export function setWorkerBudgetSettings(input, { expectedRevision } = {}) {
   let release;
@@ -75,7 +85,8 @@ export function workerPolicyFor(parent, context = {}) {
   const policy = context.goalMode ? parent.goal?.workerBudgetPolicy : getRecord('run', parent.id)?.workerBudgetPolicy;
   if (!policy) return { ...defaults, mode: 'fixed' }; // Existing goals retain their original policy.
   if (policy.version !== 1 || !Number.isSafeInteger(policy.revision) || policy.revision < 0) fail();
-  return validated(Object.fromEntries(fields.map(key => [key, policy[key]])), { version: 1, revision: policy.revision });
+  return validated(Object.fromEntries(fields.map(key => [key, policy[key]]).filter(([key, value]) => value !== undefined || !laterFields.has(key))),
+    { version: 1, revision: policy.revision });
 }
 const minimum = values => values.filter(value => value != null).reduce((left, right) => left == null ? right : Math.min(left, right), null);
 export function initialWorkerBudget(parent, context, definition, requested = {}) {

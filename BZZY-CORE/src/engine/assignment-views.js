@@ -85,7 +85,8 @@ export function compactAssignmentStatus(job) {
 }
 
 export function compactAssignmentWait(result) {
-  return { id: result.id, round: compactAssignmentRound(result.round), closure: result.closure, terminal: result.terminal };
+  return { id: result.id, round: compactAssignmentRound(result.round), closure: result.closure, terminal: result.terminal,
+    ...(result.interrupted ? { interrupted: true } : {}) };
 }
 
 export function compactAssignmentContext(job) {

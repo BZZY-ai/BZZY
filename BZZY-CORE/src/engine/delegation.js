@@ -328,14 +328,24 @@ export function followupAssignment(parent, id, input, { sharedEvidence, launch =
   });
   dispatchAssignment(id, result.round, launch); return result;
 }
-export async function waitAssignment(parentId, id, timeoutSeconds = 30, number) {
-  const deadline = Date.now() + Math.min(30, Math.max(0, timeoutSeconds)) * 1000;
+// A supervisor's wait is a model request, and its whole thread is resent every
+// time it has to ask again. Workers on a measured goal ran 270 to 490 seconds,
+// so a 30-second ceiling made waiting for one of them cost nine to sixteen
+// requests, and made running the commands itself the cheapest thing a waiting
+// supervisor could do. 120 seconds is as long as a Core tool already blocks
+// (http_request), so it is a duration the backends are known to tolerate.
+// The wait ends early when the round finishes, when the run is stopping, or
+// when the owner sends input, so a longer wait never delays any of those.
+export const maximumAssignmentWaitSeconds = 120;
+export async function waitAssignment(parentId, id, timeoutSeconds = maximumAssignmentWaitSeconds, number, { signal } = {}) {
+  const deadline = Date.now() + Math.min(maximumAssignmentWaitSeconds, Math.max(0, timeoutSeconds)) * 1000;
   while (true) {
     const job = assignmentStatus(id);
     if (job.parentSessionId !== parentId) throw new Error('Assignment belongs to another task.');
     const round = number ? getRecord('round', `${id}:${number}`) : job.round;
     if (!round) throw new Error('Unknown assignment round.');
-    if (!['starting', 'running'].includes(round.state) || Date.now() >= deadline) return { id, round, closure: job.closure, terminal: !['starting', 'running'].includes(round.state) };
+    const terminal = !['starting', 'running'].includes(round.state);
+    if (terminal || Date.now() >= deadline || signal?.aborted) return { id, round, closure: job.closure, terminal, ...(!terminal && signal?.aborted ? { interrupted: true } : {}) };
     await delay(100);
   }
 }

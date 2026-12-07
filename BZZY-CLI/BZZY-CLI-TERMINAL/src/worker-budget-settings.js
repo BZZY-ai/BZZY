@@ -2,7 +2,7 @@ const loadBudget = () => import('@bzzy/core/engine/worker-budget.js');
 const fail = code => { throw Object.assign(new Error(), { code }); };
 const whole = value => Number.isSafeInteger(value) && value > 0;
 const number = value => Number(value).toLocaleString('en-US');
-const fields = ['mode', 'initialTokenBudget', 'initialRuntimeSeconds', 'maxTokenBudget', 'maxRuntimeSeconds', 'reportReserveTokens', 'supervisorReserveTokens'];
+const fields = ['mode', 'initialTokenBudget', 'initialRuntimeSeconds', 'maxTokenBudget', 'maxRuntimeSeconds', 'reportReserveTokens', 'supervisorReserveTokens', 'supervisorHandsOnAllowance'];
 const policy = value => Object.fromEntries(fields.map(field => [field, value[field]]));
 
 // Local owner Settings only. Policy saves start no work and never alter a
@@ -32,6 +32,9 @@ export class WorkerBudgetSettings {
       row('Initial runtime', `${number(p.initialRuntimeSeconds)} seconds`, 'initialRuntimeSeconds'),
       row('Maximum tokens', p.maxTokenBudget == null ? 'Unlimited host ceiling' : number(p.maxTokenBudget), 'maxTokenBudget'),
       row('Maximum runtime', p.maxRuntimeSeconds == null ? 'Unlimited host ceiling' : `${number(p.maxRuntimeSeconds)} seconds`, 'maxRuntimeSeconds'),
+      // How many commands or edits a Delegate supervisor may run itself between
+      // reviewed assignments before Core pauses the goal; 0 only counts them.
+      row('Supervisor direct calls', p.supervisorHandsOnAllowance ? `${number(p.supervisorHandsOnAllowance)} between reviews` : 'Counted, never paused', 'supervisorHandsOnAllowance'),
       { text: p.mode === 'adaptive' ? 'Adaptive workers may request extensions within owner ceilings and the parent budget.' : 'Fixed workers keep their initial allocation; no adaptive extensions.', tone: 'muted' },
       { text: 'Unlimited removes this host ceiling. Parent budgets and explicit definition limits still apply.', tone: 'muted' },
       { text: this.dirty ? 'Save changes for new goals' : 'Saved settings', action: 'worker-budget:save', tone: 'accent' },
@@ -84,6 +87,14 @@ export class WorkerBudgetSettings {
       this.assert(); if (value == null || !value.trim()) return;
       const input = value.trim(), parsed = ceiling && /^unlimited$/i.test(input) ? null : /^\d+$/.test(input) ? Number(input) : NaN;
       if (parsed !== null && !whole(parsed)) fail('WORKER_BUDGET_INVALID');
+      this.draft[field] = parsed;
+    } else if (field === 'supervisorHandsOnAllowance') {
+      const value = await this.ui.ask('Commands or edits a Delegate supervisor may run itself between reviewed assignments · 0 counts them without pausing · Enter keeps this value · Esc cancels', {
+        initialValue: String(this.draft[field] ?? 25),
+      });
+      this.assert(); if (value == null || !value.trim()) return;
+      const parsed = /^\d+$/.test(value.trim()) ? Number(value.trim()) : NaN;
+      if (!Number.isSafeInteger(parsed) || parsed > 100000) fail('WORKER_BUDGET_INVALID');
       this.draft[field] = parsed;
     } else return;
     this.dirty = JSON.stringify(this.draft) !== JSON.stringify(policy(this.saved));

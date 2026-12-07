@@ -117,9 +117,10 @@ test('explicitly shared evidence is readable by the worker, unrelated evidence a
   const foreign = artifact(createSession(BUILTINS.codex, foreignDir), 'Private other project evidence', 'foreign');
   const input = { requestId: 'should-not-start', objective: 'Inspect response', context: 'Only compare scoped evidence', acceptanceCriteria: ['Describe the observation'] };
   await assert.rejects(host.call('delegate', { ...input, evidence: [foreign.id] }), /outside/);
-  await assert.rejects(host.call('delegate', { ...input, evidence: [selected.id], waitSeconds: 31 }), /waitSeconds/);
+  // The inline wait is bounded at 120 seconds, as long as http_request may block.
+  await assert.rejects(host.call('delegate', { ...input, evidence: [selected.id], waitSeconds: 121 }), /waitSeconds/);
   await assert.rejects(host.call('delegate', { ...input, evidence: Array(33).fill(selected.id) }), /at most 32/);
   assert.equal(listRecords('assignment').length, 0);
   const schema = taskTools(parent).find(tool => tool.name === 'delegate').inputSchema;
-  assert.equal(schema.properties.evidence.maxItems, 32); assert.equal(schema.properties.waitSeconds.maximum, 30);
+  assert.equal(schema.properties.evidence.maxItems, 32); assert.equal(schema.properties.waitSeconds.maximum, 120);
 });

@@ -190,8 +190,9 @@ test('Agent execution settings save owner allocations for new goals without chan
   assert.match(ui.settings.rows().map(row => row.text).join('\n'), /new goals.*Existing goals keep/i);
   assert.equal(ui.settings.rows().some(row => row.action === 'worker-budget:apply'), false);
   ui.chooseOne = async () => 'fixed'; await ui.settings.run('worker-budget:mode');
-  const answers = ['30000', '600', '50000', 'unlimited']; ui.ask = async () => answers.shift();
-  for (const field of ['initialTokenBudget', 'initialRuntimeSeconds', 'maxTokenBudget', 'maxRuntimeSeconds']) await ui.settings.run(`worker-budget:${field}`);
+  const answers = ['30000', '600', '50000', 'unlimited', '40']; ui.ask = async () => answers.shift();
+  for (const field of ['initialTokenBudget', 'initialRuntimeSeconds', 'maxTokenBudget', 'maxRuntimeSeconds', 'supervisorHandsOnAllowance']) await ui.settings.run(`worker-budget:${field}`);
+  assert.match(ui.settings.rows().map(row => `${row.text} ${row.value || ''}`).join('\n'), /Supervisor direct calls 40 between reviews/);
   assert.equal(getWorkerBudgetSettings().revision, 0, 'Editing is a draft until Save');
   for (const [columns, rows] of [[50, 20], [80, 24]]) {
     Object.assign(output, { columns, rows }); ui.settings.focusAction('worker-budget:save'); ui.tui.render();
@@ -201,7 +202,7 @@ test('Agent execution settings save owner allocations for new goals without chan
   await ui.settings.run('worker-budget:save');
   assert.equal(ui.settings.warning, false, ui.settings.message);
   assert.deepEqual(getWorkerBudgetSettings(), { version: 1, revision: 1, mode: 'fixed', initialTokenBudget: 30000, initialRuntimeSeconds: 600,
-    maxTokenBudget: 50000, maxRuntimeSeconds: null, reportReserveTokens: 2000, supervisorReserveTokens: 2000 });
+    maxTokenBudget: 50000, maxRuntimeSeconds: null, reportReserveTokens: 2000, supervisorReserveTokens: 2000, supervisorHandsOnAllowance: 40 });
   assert.deepEqual(loadSession(ui.sessionId), beforeSession); assert.equal(listRecords('execution').length, 0);
   assert.equal(ui.tui.entries.some(entry => entry.kind === 'user'), false);
   ui.settings.back(); assert.equal(ui.settings.page, 'core');

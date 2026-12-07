@@ -17,7 +17,7 @@ import { cancelAssignment, waitAssignment } from './delegation.js';
 import { TrafficRecorder } from './traffic.js';
 import { closeOpenActivities } from './activity.js';
 import { ActivityReporter } from './live-activity.js';
-import { activeAssignmentsFor, delegationUsage, assignmentCounts, budgetUsage, observeHandsOnTool, handsOnState, refillHandsOn } from './delegation-usage.js';
+import { activeAssignmentsFor, delegationUsage, assignmentCounts, budgetUsage, observeHandsOnTool, handsOnStop, refillHandsOn } from './delegation-usage.js';
 import { getWorkerBudgetSettings, assignmentBudgetView } from './worker-budget.js';
 import { duration } from './format-duration.js';
 import { delegationTokenLines } from './delegation-format.js';
@@ -45,7 +45,8 @@ export function classifyFailure(error) {
   return { category, message, retryable: ['rate_limit', 'timeout'].includes(category), requiresInput: ['authentication', 'missing_input'].includes(category) };
 }
 export function usageSummary(session) {
-  return delegationUsage(session);
+  // The final summary also reports the executable calls the workers made.
+  return delegationUsage(session, { toolCounts: true });
 }
 export function printGoalSummary(session, ui) {
   if (!session.goal || ['active', 'verifying'].includes(session.goal.status)) return;
@@ -111,6 +112,16 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
     if (goal) refillHandsOn(session);
     session.executionState = 'running'; if (goal) { session.goal.status = 'active'; session.deferTerminalNotification = true; }
     if (goal && session.goal.supervisorUsageBase == null) session.goal.supervisorUsageBase = Math.max(0, (session.usage?.tokens || 0) - (session.goal.nativeTokensUsed ?? session.goal.supervisorTokensUsed ?? 0));
+    // Where this goal's fresh-token count starts. Recorded once, and only for a
+    // goal that has not spent anything yet: one already under way has an
+    // unmeasured past, so its figure stays unknown rather than starting late.
+    if (goal && session.goal.supervisorFreshBase === undefined) {
+      // An unmeasured tail on the current thread would later be measured into
+      // this goal, so a goal that starts during one is unknown as well.
+      const measurable = !(session.goal.nativeTokensUsed || session.goal.supervisorTokensUsed || session.goal.tokensUsed) && !session.usage?.freshPending;
+      session.goal.supervisorFreshBase = measurable ? (Number.isSafeInteger(session.usage?.freshTokens) ? session.usage.freshTokens : 0) : null;
+      session.goal.supervisorFreshGaps = measurable ? (Number.isSafeInteger(session.usage?.freshGaps) ? session.usage.freshGaps : 0) : null;
+    }
     putRecord('run', session.id, run); saveSession(session);
     if (sessionMemoryEligible(session)) {
       try { beginSessionCompactionRun(session, run.id); }
@@ -182,9 +193,9 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
           // delegating. Stopping at this boundary is deliberate: the supervisor
           // thread grows with every one of these calls, so each later one costs
           // more than the last, and an unattended run spends fastest exactly
-          // when it has stopped delegating. A reviewed assignment refills it.
-          const hands = handsOnState(session);
-          if (hands?.exceeded && !activeAssignmentsFor(session).length) stop('supervisor_hands_on_limit');
+          // when it has stopped delegating. handsOnStop holds while a worker is
+          // running or a finished one awaits review.
+          if (handsOnStop(session)) stop('supervisor_hands_on_limit');
         } else if (!goal && options.tokenBudget != null && budgetUsage({ ...session, goal: null }) >= options.tokenBudget) stop('token_limit');
         if (session.assignmentId) {
           const assignment = getRecord('assignment', session.assignmentId), parent = assignment?.parentSessionId && loadSession(assignment.parentSessionId);

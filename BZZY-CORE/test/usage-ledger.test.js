@@ -407,38 +407,74 @@ readline.createInterface({input:process.stdin}).on('line', line => {
 // supervisor against 177M delegated and read as the brain outspending its
 // executors 3:1, when the fresh tokens behind those totals were 5.20M and
 // 4.65M — near parity. The raw totals describe thread length, not work.
-test('delegation usage separates fresh tokens from resent cache, and leaves an unreported split unknown', () => {
-  session.goal = newGoal('Compare supervisor and executor spend.', null); saveSession(session);
-  // Supervisor: a long thread, 97% of its reported input is cache.
-  session.usage = { tokens: 581_000_000, inputTokens: 100_000_000, cachedInputTokens: 97_000_000, outputTokens: 1_000_000, available: true };
-  session.goal.nativeTokensUsed = 581_000_000; saveSession(session);
-  const assignment = id => ({ id, parentSessionId: session.id, goalId: session.goal.id, currentRound: 1,
-    selection: { provider: 'deepseek', model: 'deepseek-flash' },
-    latestReport: { usage: { tokens: 88_000_000, inputTokens: 9_000_000, cachedInputTokens: 7_000_000, outputTokens: 500_000,
-      available: true, accountingComplete: true } } });
-  for (const id of ['a1', 'a2']) {
-    putRecord('assignment', id, assignment(id));
+test('fresh tokens accumulate across threads, and an interval that cannot be measured is counted, never guessed', async () => {
+  const { freshUsage } = await import('../src/engine/engines/codex.js');
+  const report = (usage, thread, input, cached, output) => ({ ...usage, inputTokens: input, inputThreadRef: thread, outputTokens: output,
+    ...freshUsage(usage, thread, { inputTokens: input, cachedInputTokens: cached, outputTokens: output }, input) });
+  // The supervisor in that goal ran through nine threads; one thread's counter
+  // is not the goal's.
+  let usage = report({}, 'thread-1', 1000, 900, 100);            // fresh so far: 200
+  usage = report(usage, 'thread-1', 5000, 4700, 300);            // 600 on this thread
+  assert.equal(usage.freshTokens, 600);
+  usage = report(usage, 'thread-2', 800, 500, 50);               // a new thread adds its own 350
+  assert.equal(usage.freshTokens, 950, 'earlier threads are kept, as the token total is');
+  assert.equal(usage.freshGaps, 0);
+
+  // A report without the cached share measures nothing; the next measured
+  // report on the same thread covers it, because the counters are cumulative.
+  usage = { ...usage, inputTokens: 1500, ...freshUsage(usage, 'thread-2', { inputTokens: 1500, outputTokens: 80 }, 1500) };
+  assert.equal(usage.freshPending, true); assert.equal(usage.freshTokens, 950);
+  usage = report(usage, 'thread-2', 2000, 1500, 100);            // 600 on thread-2 now
+  assert.equal(usage.freshTokens, 1200); assert.equal(usage.freshPending, false); assert.equal(usage.freshGaps, 0);
+
+  // If the thread ends while still unmeasured, that tail is lost for good and
+  // is recorded as a gap instead of being silently left out.
+  usage = { ...usage, inputTokens: 2600, ...freshUsage(usage, 'thread-2', { inputTokens: 2600, outputTokens: 120 }, 2600) };
+  usage = report(usage, 'thread-3', 400, 300, 20);
+  assert.equal(usage.freshGaps, 1); assert.equal(usage.freshTokens, 1320);
+
+  // A thread that was already running before the counter existed has an
+  // unmeasured past: counting starts now, and the gap is recorded.
+  let legacy = { tokens: 9_000_000, inputTokens: 8_000_000, inputThreadRef: 'old-thread', outputTokens: 50_000, available: true };
+  legacy = report(legacy, 'old-thread', 8_100_000, 8_050_000, 51_000);
+  assert.equal(legacy.freshTokens, 0, 'the unmeasured past is not attributed to this moment');
+  assert.equal(legacy.freshGaps, 1);
+});
+
+test('delegation usage reports each side’s fresh tokens only over a span measured end to end', () => {
+  session.goal = newGoal('Compare supervisor and executor spend.', null);
+  session.goal.nativeTokensUsed = 581_000_000;
+  // Supervisor: the session had spent 1,000,000 fresh tokens before this goal.
+  session.goal.supervisorFreshBase = 1_000_000; session.goal.supervisorFreshGaps = 0;
+  session.usage = { tokens: 581_000_000, freshTokens: 5_000_000, freshGaps: 0, freshPending: false, available: true };
+  saveSession(session);
+  const assignment = (id, usage) => {
+    putRecord('assignment', id, { id, parentSessionId: session.id, goalId: session.goal.id, currentRound: 1,
+      selection: { provider: 'deepseek', model: 'deepseek-flash' }, latestReport: { usage } });
     putRecord('round', `${id}:1`, { id: `${id}:1`, state: 'completed' });
-  }
+  };
+  const worked = { tokens: 88_000_000, freshTokens: 2_500_000, freshGaps: 0, freshPending: false, available: true, accountingComplete: true };
+  assignment('a1', worked); assignment('a2', worked);
+  // An assignment that never made a request is a known zero, not an unknown.
+  assignment('a3', { tokens: 0, available: true, accountingComplete: true, source: 'host-before-model-request' });
   const usage = delegationUsage(session);
   assert.equal(usage.supervisorTokens, 581_000_000);
   assert.equal(usage.delegatedTokens, 176_000_000, 'raw totals still read as a 3:1 supervisor share');
-  // Fresh work: 3,000,000 + 1,000,000 against two workers at 2,000,000 + 500,000.
-  assert.equal(usage.supervisorFreshTokens, 4_000_000);
+  assert.equal(usage.supervisorFreshTokens, 4_000_000, 'since this goal began, not since the session did');
   assert.equal(usage.delegatedFreshTokens, 5_000_000);
   assert.equal(usage.totalFreshTokens, 9_000_000);
-  assert.ok(usage.delegatedFreshTokens > usage.supervisorFreshTokens,
-    'the executors did more real work than the raw totals suggest');
+  assert.ok(usage.delegatedFreshTokens > usage.supervisorFreshTokens, 'the executors did more real work than the raw totals suggest');
   assert.equal(usage.providers[0].freshTokens, 5_000_000);
 
-  // A backend that never reported its cached share leaves the split unknown
-  // rather than letting resent context be counted as work.
-  session.usage = { tokens: 581_000_000, inputTokens: 100_000_000, outputTokens: 1_000_000, available: true };
-  session.goal.nativeTokensUsed = 581_000_000; saveSession(session);
-  const unreported = delegationUsage(session);
-  assert.equal(unreported.supervisorFreshTokens, null);
-  assert.equal(unreported.totalFreshTokens, null);
-  assert.equal(unreported.supervisorTokens, 581_000_000, 'the existing totals are unchanged');
+  // Each of these leaves the split unknown rather than letting resent context,
+  // or a span with a hole in it, be counted as work.
+  const unknown = changes => { Object.assign(session, changes.session || {}); Object.assign(session.goal, changes.goal || {}); saveSession(session); return delegationUsage(session); };
+  assert.equal(unknown({ session: { usage: { tokens: 581_000_000, available: true } } }).supervisorFreshTokens, null, 'a backend that never reported the cached share');
+  assert.equal(unknown({ session: { usage: { tokens: 581_000_000, freshTokens: 5_000_000, freshGaps: 1, available: true } } }).supervisorFreshTokens, null, 'a gap opened during the goal');
+  assert.equal(unknown({ session: { usage: { tokens: 581_000_000, freshTokens: 5_000_000, freshGaps: 0, freshPending: true, available: true } } }).supervisorFreshTokens, null, 'the latest report is unmeasured');
+  const late = unknown({ session: { usage: { tokens: 581_000_000, freshTokens: 5_000_000, freshGaps: 0, available: true } }, goal: { supervisorFreshBase: null, supervisorFreshGaps: null } });
+  assert.equal(late.supervisorFreshTokens, null, 'a goal already under way when counting began');
+  assert.equal(late.totalFreshTokens, null); assert.equal(late.supervisorTokens, 581_000_000, 'the existing totals are unchanged');
 });
 
 test('the BRAIN and HANDS summary shows new tokens so resent context is not read as work', async () => {
@@ -454,46 +490,107 @@ test('the BRAIN and HANDS summary shows new tokens so resent context is not read
     { ...inflated, supervisorFreshTokens: null }).length, 3);
 });
 
-test('the supervisor only meters work an executor could do, and a reviewed assignment refills it', async () => {
-  const { observeHandsOnTool, handsOnState, refillHandsOn, handsOnDefaults } = await import('../src/engine/delegation-usage.js');
+// A supervisor session in Delegate, as Core creates it: mode delegate, a goal
+// whose pinned policy carries the allowance, no parent and no role.
+function delegateSupervisor(allowance = 25) {
   session.mode = 'delegate';
-  session.goal = newGoal('Delegate the execution.', null); saveSession(session);
-  // Supervision is free: judging, recording and assigning are never counted.
-  for (const name of ['checkpoint', 'read_artifact', 'delegate', 'review_assignment', 'search_knowledge']) {
-    observeHandsOnTool(session, { name, actorRole: 'main' });
+  session.goal = newGoal('Delegate the execution.', null, { workerBudgetPolicy: { version: 1, revision: 1, mode: 'adaptive',
+    initialTokenBudget: 20000, initialRuntimeSeconds: 300, maxTokenBudget: null, maxRuntimeSeconds: null,
+    reportReserveTokens: 2000, supervisorReserveTokens: 2000, ...(allowance === null ? {} : { supervisorHandsOnAllowance: allowance }) } });
+  saveSession(session);
+}
+const openAssignment = (id, state) => {
+  putRecord('assignment', id, { id, parentSessionId: session.id, goalId: session.goal.id, currentRound: 1, closure: 'open',
+    selection: { provider: 'deepseek', model: 'deepseek-flash' } });
+  putRecord('round', `${id}:1`, { id: `${id}:1`, state });
+};
+
+test('the supervisor meters only executable work, identified by the running session rather than the event', async () => {
+  const { observeHandsOnTool, handsOnState, refillHandsOn } = await import('../src/engine/delegation-usage.js');
+  delegateSupervisor(25);
+  // Exactly what an engine emits: a name and a detail, with no actor fields.
+  // The UI adds those later, so a meter that waited for them counted nothing.
+  for (const name of ['checkpoint', 'bzzy/delegate', 'read_artifact', 'review_assignment', 'search_knowledge', 'Read', 'Grep']) {
+    observeHandsOnTool(session, { name, detail: 'supervision' });
   }
   assert.equal(handsOnState(session).supervisor, 0, 'supervising is not executing');
-
-  for (let i = 0; i < handsOnDefaults.allowance; i++) observeHandsOnTool(session, { name: 'shell', actorRole: 'main' });
-  assert.equal(handsOnState(session).supervisor, handsOnDefaults.allowance);
-  assert.equal(handsOnState(session).exceeded, false, 'the allowance itself is not a breach');
-  observeHandsOnTool(session, { name: 'edit', actorRole: 'main' });
-  assert.equal(handsOnState(session).exceeded, true, 'the brain is now doing the executor’s job');
-
-  // Worker calls are counted for the breakdown but never spend the allowance.
-  for (let i = 0; i < 50; i++) observeHandsOnTool(session, { name: 'shell', actorRole: 'worker' });
-  assert.equal(handsOnState(session).delegated, 50);
-  assert.equal(handsOnState(session).sinceAssignment, handsOnDefaults.allowance + 1);
+  for (const name of ['shell', 'edit', 'web', 'Bash', 'Write', 'WebFetch']) observeHandsOnTool(session, { name, detail: 'ls' });
+  assert.equal(handsOnState(session).supervisor, 6, 'both backends’ names for commands, edits and web requests count');
+  assert.equal(handsOnState(session).sinceReview, 6);
 
   refillHandsOn(session);
-  const refilled = handsOnState(session);
-  assert.equal(refilled.exceeded, false, 'delegating buys the right to work directly again');
-  assert.equal(refilled.sinceAssignment, 0);
-  assert.equal(refilled.supervisor, handsOnDefaults.allowance + 1, 'the goal total is never reset');
-  assert.equal(refilled.delegated, 50);
+  assert.equal(handsOnState(session).sinceReview, 0, 'a reviewed assignment restores the allowance');
+  assert.equal(handsOnState(session).supervisor, 6, 'the goal total is never reset');
 
-  // Solo sessions are untouched by any of this.
-  const solo = { ...session, mode: 'solo', goal: newGoal('Work alone.', null) };
-  observeHandsOnTool(solo, { name: 'shell', actorRole: 'main' });
-  assert.equal(handsOnState(solo).supervisor, 0);
+  // A worker's own process never spends its supervisor's allowance, and solo
+  // sessions are not metered at all.
+  const worker = { ...session, id: randomUUID(), parentSessionId: session.id, role: 'executor', goal: { ...session.goal } };
+  assert.equal(observeHandsOnTool(worker, { name: 'shell' }), null);
+  const solo = { ...session, mode: 'solo', goal: { ...session.goal } };
+  assert.equal(observeHandsOnTool(solo, { name: 'shell' }), null);
+  assert.equal(handsOnState(solo), null);
+});
+
+test('the stop waits for running and unreviewed assignments, and cannot be dodged by leaving one unreviewed', async () => {
+  const { observeHandsOnTool, handsOnStop, handsOnState, handsOnNotice, refillHandsOn } = await import('../src/engine/delegation-usage.js');
+  delegateSupervisor(25);
+  const run = calls => { for (let i = 0; i < calls; i++) observeHandsOnTool(session, { name: 'shell' }); };
+  run(14); assert.equal(handsOnNotice(session), null, 'no notice while most of the allowance remains');
+  run(1);
+  assert.match(handsOnNotice(session).message, /15 commands or edits yourself.*pauses this goal after 25 direct calls/s,
+    'the supervisor is told before the limit, in terms it can act on');
+  run(10); assert.equal(handsOnStop(session), false, 'the allowance itself is not a breach');
+  run(1); assert.equal(handsOnState(session).exceeded, true);
+  assert.equal(handsOnStop(session), true, 'nothing delegated: the brain is doing the executor’s job');
+
+  // A running worker is never cancelled by this rule.
+  openAssignment('running-worker', 'running');
+  assert.equal(handsOnStop(session), false);
+  // Its completion must not trip the stop before the brain can review it.
+  putRecord('round', 'running-worker:1', { id: 'running-worker:1', state: 'completed' });
+  assert.equal(handsOnStop(session), false, 'a finished assignment awaiting review refills the allowance once reviewed');
+  // Leaving it unreviewed is not a way around the limit.
+  run(74); assert.equal(handsOnStop(session), false, 'exactly four times the allowance is still within it');
+  run(1); assert.equal(handsOnStop(session), true, 'past four times the allowance the run stops regardless');
+  refillHandsOn(session);
+  assert.equal(handsOnStop(session), false);
+});
+
+test('a goal admitted before the rule, or an owner who sets 0, is observed and never paused', async () => {
+  const { observeHandsOnTool, handsOnStop, handsOnState, handsOnNotice } = await import('../src/engine/delegation-usage.js');
+  for (const allowance of [null, 0]) {   // null: the policy predates the field
+    delegateSupervisor(allowance);
+    for (let i = 0; i < 500; i++) observeHandsOnTool(session, { name: 'shell' });
+    assert.equal(handsOnState(session).supervisor, 500, 'the work is still counted and reported');
+    assert.equal(handsOnStop(session), false); assert.equal(handsOnNotice(session), null);
+  }
 });
 
 test('the summary names who actually did the executable work', async () => {
   const { delegationTokenLines } = await import('../src/engine/delegation-format.js');
+  const usage = { supervisorTokens: 581_270_983, delegatedTokens: 176_901_184, totalTokens: 758_172_167, complete: true,
+    assignmentCount: 19, providers: [{ provider: 'deepseek', model: 'deepseek-flash', available: true }], agents: [] };
   // The measured goal: 2,236 shell + 402 edits + 14 web by the brain.
-  const lines = delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
-    { supervisorTokens: 581_270_983, delegatedTokens: 176_901_184, totalTokens: 758_172_167, complete: true,
-      assignmentCount: 19, providers: [{ provider: 'deepseek', model: 'deepseek-flash', available: true }], agents: [],
-      handsOn: { supervisor: 2652, delegated: 2354, sinceAssignment: 0, allowance: 25, refill: 25, exceeded: false } });
-  assert.match(lines.at(-1), /HANDS-ON CALLS: BRAIN 2,652 · HANDS 2,354 · 53% done by the brain/);
+  assert.match(delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
+    { ...usage, handsOn: { supervisor: 2652, delegated: 2354, sinceReview: 0, allowance: 25 } }).at(-1),
+    /HANDS-ON CALLS: BRAIN 2,652 · HANDS 2,354 · 53% done by the brain/);
+  // Mid-run the workers' calls have not been read, and no ratio is invented.
+  assert.equal(delegationTokenLines({ provider: 'codex', model: 'gpt-5.6-sol' },
+    { ...usage, handsOn: { supervisor: 40, sinceReview: 3, allowance: 25 } }).at(-1), 'HANDS-ON CALLS: BRAIN 40');
+});
+
+test('the final summary reads each worker’s executable calls from its own record', async () => {
+  const { appendEvent } = await import('../src/engine/database.js');
+  const { observeHandsOnTool } = await import('../src/engine/delegation-usage.js');
+  delegateSupervisor(25);
+  const worker = randomUUID();
+  putRecord('assignment', 'a1', { id: 'a1', parentSessionId: session.id, goalId: session.goal.id, currentRound: 1, closure: 'accepted',
+    workerSessionId: worker, selection: { provider: 'deepseek', model: 'deepseek-flash' } });
+  putRecord('round', 'a1:1', { id: 'a1:1', state: 'completed' });
+  for (const name of ['shell', 'shell', 'edit', 'bzzy/record_evidence', 'finish_assignment']) appendEvent(worker, 'tool', { name, actorRole: 'worker' });
+  appendEvent(randomUUID(), 'tool', { name: 'shell' });   // another session's work is not this goal's
+  observeHandsOnTool(session, { name: 'shell' });
+  assert.equal(delegationUsage(session).handsOn.delegated, undefined, 'never read on the control tick');
+  const summary = delegationUsage(session, { toolCounts: true });
+  assert.equal(summary.handsOn.supervisor, 1); assert.equal(summary.handsOn.delegated, 3);
 });
