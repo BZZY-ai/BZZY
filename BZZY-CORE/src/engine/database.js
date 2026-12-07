@@ -24,7 +24,14 @@ export function database() {
   // (SQLITE_BUSY past busy_timeout). The only cost is that a power/OS crash may
   // drop the last transaction(s) since the last checkpoint — never corruption —
   // and event replay/checkpoints recover the rest.
-  connection.exec(`PRAGMA busy_timeout=10000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
+  // 30s, not 10s: a long goal runs many workers that stream events into this
+  // one database continuously, and an owner command such as `bzzy --attach`
+  // has to take the single writer lock to claim session input. Ten seconds of
+  // sustained worker writing was enough to expire that wait and fail the
+  // command outright. Waiting longer only costs a slower command under load,
+  // while failing costs the owner their attach. Write transactions take the
+  // lock up front (BEGIN IMMEDIATE), so a longer wait cannot deadlock.
+  connection.exec(`PRAGMA busy_timeout=30000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;
     CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS records (kind TEXT NOT NULL, id TEXT NOT NULL, data TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY(kind,id));
     CREATE INDEX IF NOT EXISTS records_work_unit_scope_v2 ON records(json_extract(data,'$.sessionId'),json_extract(data,'$.version'),

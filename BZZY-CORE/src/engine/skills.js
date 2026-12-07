@@ -340,6 +340,30 @@ export function publishLearnedSkill(definition, options = {}) {
   const proposed = { name: definition.name, description: definition.description, instructions: definition.instructions,
     ...(definition.domain ? { domain: definition.domain } : {}) };
   const inputHash = digest({ definition: proposed, ...selected, provenance: source }), id = digest([selected.projectId, requestId]);
+  // Read every comparable SKILL.md before taking the writer lock. These are up
+  // to 1,024 synchronous file reads, and SQLite has one writer: holding it
+  // through them stalled every other writer on the host, which is what a user
+  // command waiting past its busy timeout reports as "database is locked".
+  // Reads are safe outside the transaction because publication is idempotent
+  // by request ID and the loops below still re-read anything not cached here.
+  const bodies = new Map();
+  for (const [recordKind, states] of [[kind, null], [candidateKind, ['pending', 'evaluated']]]) {
+    const where = states ? ` AND json_extract(data,'$.state') IN (${states.map(() => '?').join(',')})` : '';
+    const provenanceKinds = states ? "json_extract(data,'$.provenance.kind')='learning'" : "json_extract(data,'$.provenance.kind') IN ('learning','learning-update')";
+    try {
+      for (const row of database().prepare(`SELECT data FROM records WHERE kind=? AND json_extract(data,'$.scope')='project'
+        AND json_extract(data,'$.projectId')=? AND ${provenanceKinds}${where} LIMIT 512`).all(recordKind, selected.projectId, ...(states || []))) {
+        const existing = JSON.parse(row.data);
+        if (recordKind === kind && existing.procedureFingerprintSchema === 2 && existing.procedureFingerprint) continue;
+        try { bodies.set(`${recordKind}:${idOf(existing)}`, readRecord(existing, { file: 'SKILL.md' }, { raw: true }).toString('utf8')); } catch { /* re-read inside */ }
+      }
+    } catch { /* The loops below fall back to reading each record themselves. */ }
+  }
+  const skillBody = (recordKind, existing) => {
+    const cached = bodies.get(`${recordKind}:${idOf(existing)}`);
+    if (cached !== undefined) return cached;
+    return readRecord(existing, { file: 'SKILL.md' }, { raw: true }).toString('utf8');
+  };
   return atomic(db => {
     const previous = getRecord(learningPublicationKind, id);
     if (previous) {
@@ -361,7 +385,7 @@ export function publishLearnedSkill(definition, options = {}) {
       const existing = JSON.parse(row.data);
       let existingFingerprint = existing.procedureFingerprintSchema === 2 ? existing.procedureFingerprint : null;
       if (!existingFingerprint) {
-        try { const markdown = readRecord(existing, { file: 'SKILL.md' }, { raw: true }).toString('utf8');
+        try { const markdown = skillBody(kind, existing);
           const body = /^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]+)$/.exec(markdown)?.[1];
           if (body) existingFingerprint = procedureFingerprint({ description: existing.description, instructions: body, domain: existing.domain });
         } catch { continue; }
@@ -388,7 +412,7 @@ export function publishLearnedSkill(definition, options = {}) {
     for (const row of pending) {
       const existing = JSON.parse(row.data);
       try {
-        const markdown = readRecord(existing, { file: 'SKILL.md' }, { raw: true }).toString('utf8');
+        const markdown = skillBody(candidateKind, existing);
         const body = /^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]+)$/.exec(markdown)?.[1];
         if (!body) continue;
         // The procedure is the instructions; the description only says when it
