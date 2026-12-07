@@ -1,6 +1,7 @@
 import { database, digest, getRecord } from './database.js';
 import { knowledgeAccess, allowedKnowledgeSessionIds, cleanKnowledgeText, cleanKnowledgeValue, searchKnowledgeIndex, canonicalKnowledgeSource,knowledgeRecordText,knowledgeSourceRevision,knowledgeIndexRevision } from './knowledge-index.js';
 import { memoryFreshness } from './memory.js';
+import { restatesKnowledge } from './knowledge-text.js';
 import { recordBelongsToProject } from './project-identity.js';
 
 const candidateLimit = 32;
@@ -110,10 +111,32 @@ export function taskKnowledgeBrief(session, goal, { maximumBytes = 2200 } = {}) 
     } catch { brief.omitted++; }
   }
   selected.sort((a,b) => Number(b.item.sourceScope === 'session') - Number(a.item.sourceScope === 'session') || b.relevance-a.relevance);
-  for (const { item, source } of selected) {
-    brief.items.push(item);
+  // Deliver each conclusion once. Reviews restate their own lessons, so a
+  // two-token objective like "medium severity" can match thirteen wordings of
+  // the same claim and spend the whole budget on it while unrelated records are
+  // omitted. The best-ranked wording is already first after the sort.
+  //
+  // Delivery only: nothing is merged, retired or rewritten, and every dropped
+  // record stays searchable and counted in `omitted`. Restricted to plain
+  // memories whose truth agrees — findings and goal outcomes keep their own
+  // identity, and a stale, disputed or differently-judged record still carries
+  // a warning the model has to see, so none of those are ever folded away.
+  // Folding happens within one scope only. That this session reached a claim
+  // and that separately attributed project history also reached it are two
+  // different things, and the brief labels them separately, so a restatement
+  // never hides the other scope's independent record.
+  const deliverable = ({ item }) => item.kind === 'memory' && !item.stale && !item.disputed;
+  const delivered = [];
+  for (const entry of selected) {
+    if (deliverable(entry) && delivered.some(previous => previous.item.sourceScope === entry.item.sourceScope
+      && previous.item.recordKind === entry.item.recordKind
+      && previous.item.truth === entry.item.truth && restatesKnowledge(entry.source.statement, previous.source.statement))) {
+      brief.omitted++; continue;
+    }
+    if (deliverable(entry)) delivered.push(entry);
+    brief.items.push(entry.item);
     if (bytes(brief) > maximumBytes) { brief.items.pop(); brief.omitted++; continue; }
-    sources.push(source);
+    sources.push(entry.source);
   }
   // An extra matching candidate is evidence of omissions, not an exact total.
   if (candidates.more) brief.omitted++;

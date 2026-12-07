@@ -10,6 +10,7 @@ import { assertPublicWorkspacePath } from './private-paths.js';
 import { recordBelongsToProject } from './project-identity.js';
 import { knowledgeAccess, allowedKnowledgeSessionIds, assertKnowledgeText, indexKnowledgeRecord, searchKnowledgeIndex, scopedRecord, reverseMemorySources,
   refreshKnowledgeRecords,canonicalKnowledgeSource,cleanKnowledgeValue,initializeMemoryLinkCoverage,memoryRelationshipCoverage,checkMemoryRelationships } from './knowledge-index.js';
+import { restatesKnowledge } from './knowledge-text.js';
 import { applyCheckpointItems } from './checkpoint-items.js';
 import { validateInvestigationBlockers } from './session-investigation.js';
 export { checkpointOperationProperties } from './checkpoint-items.js';
@@ -149,6 +150,80 @@ export function remember(session, input, { learningJobId, sourceIds = [] } = {})
   });
   writeProjectRecord(session, 'memory', record.id, record);
   indexKnowledgeRecord(access.project, 'memory', record.id, session.id, `${record.statement}\n${record.rationale}`, record);
+  return record;
+}
+
+// ---- Restated lessons ------------------------------------------------------
+// A learning review is shown the lessons it already wrote and still proposes
+// them again in new words, four per review, for as long as an engagement runs.
+// Every exact-match check passes, so each restatement became another record:
+// one real hunt stored 63 memories carrying 28 distinct claims, and the recall
+// brief then spent its entire budget on one of them restated thirteen times.
+//
+// `remember` is unchanged: an owner or a model recording knowledge directly
+// always gets its own record. Only the learning reviewer consults these, and
+// only to decide whether it is adding a claim or repeating one. The existing
+// record keeps its statement, truth, evidence and provenance; reinforcement
+// only notes that another authorized review reached the same conclusion again,
+// which is a count of agreement and never a verification (`truth` never moves).
+export function findRestatedMemory(session, { kind, statement }) {
+  const access = knowledgeAccess(session);
+  if (access.disabled || !kind || !statement) return null;
+  const allowed = allowedKnowledgeSessionIds(session, access);
+  const rows = database().prepare(`SELECT data FROM records WHERE kind='memory'
+    AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.kind')=?
+    AND json_extract(data,'$.invalidatedAt') IS NULL
+    ORDER BY json_extract(data,'$.createdAt') DESC LIMIT 256`).all(access.project.id, kind);
+  for (const row of rows) {
+    const record = JSON.parse(row.data);
+    // Same engagement, same agent namespace, and still a live claim.
+    if (!scopedRecord(record, access, allowed) || record.truth === 'stale') continue;
+    if ((record.agent ?? null) !== (session.agentNamespace ?? null)) continue;
+    if (!restatesKnowledge(statement, record.statement)) continue;
+    // Supersession and contradiction are relations held outside the record, so
+    // they are checked only once a wording matches. A claim another record has
+    // superseded or contradicted is left alone: reinforcing it would quietly
+    // restore knowledge this engagement already moved past, and the proposal
+    // is stored as its own record instead.
+    if (reverseMemorySources(record.id, 'supersedes', { readOnly: true }).some(item => !item.invalidatedAt)) continue;
+    if (reverseMemorySources(record.id, 'contradicts', { readOnly: true }).some(item => !item.invalidatedAt)) continue;
+    if ((record.contradictions || []).length) continue;
+    return record;
+  }
+  return null;
+}
+
+export function reinforceMemory(session, id, { learningJobId, sourceIds = [], requestId } = {}) {
+  const access = knowledgeAccess(session);
+  const job = getRecord('core.learning.job', learningJobId);
+  if (!job || job.state !== 'running' || job.sessionId !== session.id || job.projectId !== access.project.id
+    || (job.agentNamespace ?? null) !== (session.agentNamespace ?? null)
+    || !Array.isArray(sourceIds) || sourceIds.some(reference => !job.sourceRefs?.some(ref => ref.id === reference))) {
+    throw new Error('Learning provenance does not match the active authorized review.');
+  }
+  if (typeof requestId !== 'string' || !/^[A-Za-z0-9_.:-]{1,128}$/.test(requestId)) throw new Error('Use a bounded knowledge request ID.');
+  const request = `${session.id}:${requestId}`;
+  const record = atomic(db => {
+    const receipt = getRecord('core.memory.reinforcement', request);
+    if (receipt) return getRecord('memory', receipt.memoryId) || receipt.record;
+    const current = getRecord('memory', id);
+    if (!current || !scopedRecord(current, access, allowedKnowledgeSessionIds(session, access))) throw new Error('Knowledge belongs to another engagement.');
+    const reinforcements = [...(current.reinforcements || []), { jobId: learningJobId, sessionId: session.id, at: now() }].slice(-16);
+    // The statement, rationale, truth, evidence and original provenance are
+    // untouched. Only the agreeing sources and their count are added.
+    const updated = { ...current, reinforcements, reinforcedCount: reinforcements.length,
+      provenance: current.provenance && typeof current.provenance === 'object'
+        ? { ...current.provenance, sourceIds: [...new Set([...(current.provenance.sourceIds || []), ...sourceIds])].slice(0, 32) }
+        : current.provenance,
+      revision: (current.revision || 1) + 1, updatedAt: now() };
+    putRecord('memory', id, updated, db);
+    putRecord('core.memory.revision', `${id}:${updated.revision}`, updated, db);
+    putRecord('core.memory.reinforcement', request, { memoryId: id, jobId: learningJobId, record: updated }, db);
+    appendEvent(session.id, 'learning.lesson-reinforced', { id, jobId: learningJobId, kind: updated.kind,
+      reinforcedCount: updated.reinforcedCount, projectId: updated.projectId }, db);
+    return updated;
+  });
+  writeProjectRecord({ ...session, agentNamespace: record.agent }, 'memory', id, record);
   return record;
 }
 

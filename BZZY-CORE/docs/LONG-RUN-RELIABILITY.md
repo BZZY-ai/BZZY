@@ -89,7 +89,16 @@ is always considered as a fallback, beyond that candidate limit and exempt from
 the objective-token filter, so a generic objective that shares no terms with the
 goal's recorded decisions (which otherwise leaves the brief empty) still delivers
 the goal's own archived rejections and open questions instead of nothing; its live
-latest-checkpoint items stay in the capsule and are not duplicated. Coverage/omissions are explicit; this is
+latest-checkpoint items stay in the capsule and are not duplicated.
+
+Each conclusion is delivered once. Reviews restate their own lessons, so a
+two-word objective such as "medium severity" can match thirteen wordings of one
+claim and spend the whole brief on it while unrelated records are omitted. The
+best-ranked wording is delivered and later restatements of it are counted as
+omissions. This bounds delivery only: nothing is merged, retired or rewritten,
+every record stays searchable, and findings, goal outcomes and any stale,
+disputed or differently-judged record keep their own entry, because their
+warnings are exactly what the model must see. Coverage/omissions are explicit; this is
 not an exhaustive project search or semantic relevance guarantee. Project-file-only
 notes and oversized records remain available through explicit knowledge search.
 Reads do not index conversations or create memory, learning or model jobs. Evidence

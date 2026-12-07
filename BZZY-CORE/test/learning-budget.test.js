@@ -38,7 +38,11 @@ test('the backend ceiling of a review is its job budget, never the remainder of 
   const result = await runLearningJob(job.id, { runReview: async ({ budget }) => { ceiling = budget.tokenBudget; return noChange(35000)(); } });
   assert.equal(ceiling, 48000, 'the review may use its whole job budget');
   assert.equal(result.state, 'completed'); assert.equal(result.attemptBudget.tokenBudget, 48000);
-  assert.equal(result.reservedTokens, 30000, 'the reservation is what the day could still hold');
+  // The reservation is the expected cost of one review (half the job budget
+  // until the route has been measured), not the ceiling and not the whole
+  // remainder of the day: an unknown outcome is charged this, so sizing it at
+  // the ceiling spent 48000 on reviews that measurably cost about 20000.
+  assert.equal(result.reservedTokens, 24000, 'the reservation is the expected cost of one review');
   assert.equal(reservation(job).tokensUsed, 35000); assert.equal(reservation(job).conservative, false);
   assert.equal(learningUsage().tokensUsed, 35000, 'a reported overage is charged'); assert.equal(learningUsage().reservedTokens, 0);
 });
@@ -128,6 +132,9 @@ test('a stop at the token ceiling is settled at its measured usage, while other 
   assert.equal(reservation(limited).conservative, false); assert.equal(learningUsage().tokensUsed, 30000);
   const cancelled = explicit(), unknown = await review(cancelled, { stopReason: 'learning_cancelled', usage: { tokens: 30000, available: true } });
   assert.equal(unknown.state, 'budget_limited'); assert.equal(unknown.requestOutcome, 'uncertain');
-  assert.equal(reservation(cancelled).conservative, true); assert.equal(reservation(cancelled).tokensUsed, 48000);
-  assert.equal(learningUsage().tokensUsed, 78000); assert.equal(learningUsage().reservedTokens, 0);
+  // Charged the measured expected cost of this route (30000 + 25% margin),
+  // not the job ceiling.
+  assert.equal(reservation(cancelled).conservative, true); assert.equal(reservation(cancelled).tokensUsed, 37500);
+  assert.equal(learningUsage().tokensUsed, 67500, '30000 measured plus the 37500 expected cost of the uncertain request');
+  assert.equal(learningUsage().reservedTokens, 0);
 });

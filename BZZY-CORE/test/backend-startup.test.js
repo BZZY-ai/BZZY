@@ -93,5 +93,8 @@ test('unbranded failures cannot claim pre-dispatch zero usage or inject private 
   const job = queueLearningReview(session, { reason: 'explicit', sourceId: source.id });
   const failed = await runLearningJob(job.id, { runReview: async () => { throw fake; } });
   assert.equal(failed.state, 'failed'); assert.equal(failed.backendFailure, undefined);
-  assert.equal(learningUsage().tokensUsed, job.budget.tokenBudget);
+  // An unproven failure is still charged conservatively, but the conservative
+  // amount is the expected cost of one review, not the job ceiling: a provider
+  // rejection that failed in four seconds used to cost a full 48,000.
+  assert.equal(learningUsage().tokensUsed, Math.ceil(job.budget.tokenBudget / 2));
 });

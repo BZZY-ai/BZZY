@@ -148,10 +148,14 @@ stops itself, is the job's whole remaining budget and never the remainder of the
 day. What the day must still hold before the review is sent is the **expected
 cost of one review**: measured on the pinned route when available
 (`core.learning.route-usage`, with a 25% margin), otherwise half the job budget.
-Its **reservation**, charged in full when the outcome is unknown, is the ceiling
-or what is left of the day when that is less. Using the day's remainder as the
-ceiling dispatched reviews that could only be cut off after they had been paid
-for; a reported overage is charged instead.
+Its **reservation**, charged in full when the outcome is unknown, is that same
+expected cost, or what is left of the day when that is less. Using the day's
+remainder as the ceiling dispatched reviews that could only be cut off after
+they had been paid for; a reported overage is charged instead. The reservation
+is deliberately not the ceiling: reviews that measurably cost about 20,000
+tokens each held 48,000, and two provider rejections that failed in four
+seconds were each charged a full 48,000 — two thirds of a day's budget for work
+no model performed.
 
 A day that cannot fund the expected cost defers the review (`paused`,
 `daily_budget`) without any model request. This deferral is a scheduler
@@ -227,7 +231,23 @@ inspected record resolves to that record; a proposal left without an inspected
 source is dropped; proposals beyond the limits (four lessons, two skills, two
 profiles, four resolutions, two skill updates) are dropped. A Markdown fence or
 a sentence around the JSON object is tolerated. The review fails as rejected
-output only when it is not a JSON object or no proposal survives. Each job keeps
+output only when it is not a JSON object or no proposal survives.
+
+A review is shown this project's recorded lessons and still restates them in
+new words, so a lesson that repeats a recorded claim is stored as agreement
+rather than as a second record: the existing record keeps its statement,
+rationale, truth, evidence and provenance, and gains the agreeing sources, a
+`reinforcedCount` and a new revision. Reinforcement is never verification — a
+restated hypothesis stays a hypothesis — and a review whose lessons were all
+restatements completes as no change, which is the honest signal that an
+engagement's lessons have converged. Restatement is judged on content words,
+requires the same record kind, and skips stale, superseded and disputed
+records, whose warnings the model still needs. A model's or an owner's own
+`remember` always creates its own record, and finishing an interrupted
+publication returns the record that proposal already created. Without this, one
+three-day engagement stored 63 lessons carrying 28 distinct claims.
+
+Each job keeps
 an `outputDiagnostics` receipt of the envelope, the proposals received and
 accepted per kind, and the count of each rejected clause. It contains fixed
 names and counts, never model text.
@@ -245,8 +265,12 @@ The model cannot administer profiles, mark conclusions verified or broaden scope
 
 Each published skill retains its learning job and source-session provenance,
 immutable version and history. Job/index receipts make recovery idempotent.
-Exact duplicate procedures and pending candidates are reused; similarity alone
-never authorizes a merge. Conflicting existing project or global names are kept.
+Exact duplicate procedures are reused. A pending candidate the owner has not
+accepted also absorbs a restatement of itself, within the same project and
+domain, so a reworded procedure does not stage a synonym; the same engagement
+otherwise staged 26 candidates for about five procedures. Similarity never
+merges a published or enabled method, never changes an owner's enable decision,
+and never authorizes a merge anywhere else. Conflicting existing project or global names are kept.
 Library marks learned entries and offers Disable and Delete.
 Deletion retains history and a tombstone, so replaying an old learning result
 cannot recreate or re-enable it. Learning results link directly to the saved

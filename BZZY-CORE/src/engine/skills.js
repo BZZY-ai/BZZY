@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { home, privateDir, readJson } from './files.js';
 import { database, transaction, getRecord, putRecord, digest, appendEvent, now } from './database.js';
 import { assertShareText, sharedSecrets } from './share-bundle-policy.js';
+import { restatesKnowledge } from './knowledge-text.js';
 import { resolveProjectIdentity, projectIdentityForSession } from './project-identity.js';
 import { recordLibraryCreation } from './library-notifications.js';
 import { skillEvolutionSettings, currentEvolutionFixture } from './skill-evolution-policy.js';
@@ -376,12 +377,26 @@ export function publishLearnedSkill(definition, options = {}) {
     const pending = db.prepare(`SELECT data FROM records WHERE kind=? AND json_extract(data,'$.scope')='project'
       AND json_extract(data,'$.projectId')=? AND json_extract(data,'$.provenance.kind')='learning'
       AND json_extract(data,'$.state') IN ('pending','evaluated') LIMIT 512`).all(candidateKind, selected.projectId);
+    // An inert candidate the owner has not accepted may also absorb a
+    // restatement of itself. Reviews reword their own procedures, so exact
+    // fingerprints alone staged 26 candidates for 5 real procedures in one
+    // engagement and left the owner a queue of synonyms to triage. This is
+    // limited to pending, disabled, learning-authored candidates in the same
+    // project and domain: published and enabled methods keep the exact-match
+    // rule above, so similarity still never merges a method in use or changes
+    // an owner's enable decision.
     for (const row of pending) {
       const existing = JSON.parse(row.data);
       try {
         const markdown = readRecord(existing, { file: 'SKILL.md' }, { raw: true }).toString('utf8');
         const body = /^---\r?\n[\s\S]*?\r?\n---\r?\n([\s\S]+)$/.exec(markdown)?.[1];
-        if (!body || procedureFingerprint({ description: existing.description, instructions: body, domain: existing.domain }) !== fingerprint) continue;
+        if (!body) continue;
+        // The procedure is the instructions; the description only says when it
+        // applies, and reviews vary that line far more than the steps. Matching
+        // on the body is what identifies the same procedure.
+        if (procedureFingerprint({ description: existing.description, instructions: body, domain: existing.domain }) !== fingerprint
+          && !(!existing.enabled && (existing.domain || 'security') === (proposed.domain || 'security')
+            && restatesKnowledge(proposed.instructions, body))) continue;
       } catch { continue; }
       const record = { id, requestId, inputHash, jobId: source.jobId, sourceSessionId: session.id,
         skillId: null, candidateId: existing.id, candidateVersion: existing.version, requestedName: proposed.name, name: existing.name,

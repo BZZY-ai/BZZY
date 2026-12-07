@@ -31,10 +31,30 @@ function queued() {
   const source = message();
   return { source, job: queueLearningReview(session, { reason: 'explicit', sourceId: source.id }) };
 }
-const lesson = (sourceIds, changes = {}) => ({ kind: 'hypothesis', statement: `Compare a controlled baseline before classifying a response (${randomUUID()}).`,
+// Each proposal states a different claim. Reusing one sentence would make
+// every lesson a restatement of the last, which the host now folds into the
+// record it already holds -- these tests are about citations and limits, so
+// their proposals have to be genuinely distinct knowledge.
+const claims = [
+  'Compare a controlled baseline before classifying an authorization response.',
+  'Record the exact request headers that produced a cache hit on a shared edge.',
+  'Enumerate pagination cursors to detect records outside the current tenant.',
+  'Capture the signed download expiry before treating a link as durable.',
+  'Verify that a websocket upgrade retains the original session identity.',
+  'Measure name resolution separately from the proxy when a fetch fails.',
+  'Confirm an invitation message arrives before calling the guest path reachable.',
+  'Inspect the redirect allowlist for wildcard subdomain acceptance.',
+];
+const procedures = [
+  'Record the authorized baseline, repeat the request without access, and stop when the control is unavailable.',
+  'Capture both cache keys, replay the static-looking path anonymously, and stop when no shared cache answers.',
+  'Page every cursor to its end, compare tenant identifiers, and stop when an identifier cannot be attributed.',
+];
+let claimIndex = 0, procedureIndex = 0;
+const lesson = (sourceIds, changes = {}) => ({ kind: 'hypothesis', statement: claims[claimIndex++ % claims.length],
   rationale: 'The recorded comparison was the decisive check.', evidence: [], sourceIds, ...changes });
 const skill = (sourceIds, changes = {}) => ({ name: `baseline-check-${randomUUID().slice(0, 8)}`, description: 'When an authorization result needs a control.',
-  instructions: `Record the authorized baseline, repeat the request without access, and stop when the control is unavailable (${randomUUID()}).`, sourceIds, ...changes });
+  instructions: procedures[procedureIndex++ % procedures.length], sourceIds, ...changes });
 const review = (job, output, tokens = 200) => runLearningJob(job.id, { runReview: async () => ({ text: typeof output === 'string' ? output : JSON.stringify(output), tokens }) });
 const lessons = () => listRecords('memory').filter(record => record.provenance?.kind === 'learning');
 

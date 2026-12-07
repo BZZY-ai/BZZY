@@ -399,7 +399,9 @@ test('review timeout is explicit, conservatively accounted and backs off fresh a
   await started; t.mock.timers.tick(90001);
   const failed = await pending;
   assert.equal(failed.state, 'budget_limited'); assert.equal(failed.failureKind, 'timeout'); assert.equal(failed.requestOutcome, 'uncertain');
-  assert.equal(learningUsage().tokensUsed, 12000);
+  // An unknown outcome is charged the expected cost of one review, which is
+  // half the job budget while the route has no measurement of its own.
+  assert.equal(learningUsage().tokensUsed, 6000);
   const event = appendEvent(session.id, 'message.user', { text: 'A fresh unrelated correction.' });
   const next = queueLearningReview(session, { reason: 'user_correction', sourceId: event.id });
   assert.deepEqual(await processLearningReviews({ runReview: () => assert.fail('Route failure backoff must defer fresh automatic inference') }), []);
