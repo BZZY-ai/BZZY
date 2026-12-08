@@ -143,7 +143,7 @@ export class TrafficRecorder {
       const constraint = !excluded && responseConstraint(incoming.statusCode, incoming.headers);
       const hold = constraint && this.backoffOwner ? rememberBackoff(this.backoffOwner, url, constraint, incoming.headers['retry-after']) : null;
       response.writeHead(incoming.statusCode, incoming.headers);
-      incoming.on('data', chunk => { responseBytes += chunk.length; responseHash.update(chunk); });
+      incoming.on('data', chunk => { responseBytes += chunk.length; if (!recorded) { try { responseHash.update(chunk); } catch { /* Hash finalized by recordCompletedResponse; the record is written once, so drop late chunks instead of crashing the runner. */ } } });
       incoming.pipe(response);
       incoming.once('end', () => {
         if (excluded) return;
@@ -154,7 +154,7 @@ export class TrafficRecorder {
     if (!guarded) upstream.setTimeout(60000, () => upstream.destroy(new Error('Proxy upstream timeout.')));
     upstream.on('socket', socket => { this.sockets.add(socket); socket.on('close', () => this.sockets.delete(socket)); });
     upstream.on('error', error => { if (!response.headersSent) response.writeHead(502); response.end(); if (!excluded) { putRecord('traffic', id, { ...entry, error: error.message }); this.emit('network.error', { ...entry, message: error.message }); } });
-    request.on('data', chunk => { requestBytes += chunk.length; requestHash.update(chunk); });
+    request.on('data', chunk => { requestBytes += chunk.length; if (!recorded) { try { requestHash.update(chunk); } catch { /* Hash finalized by recordCompletedResponse; the record is written once, so drop late chunks instead of crashing the runner. */ } } });
     request.once('end', () => { requestEnded = true; recordCompletedResponse(); });
     request.pipe(upstream);
     request.on('aborted', () => upstream.destroy());

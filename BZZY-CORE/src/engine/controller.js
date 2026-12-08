@@ -229,11 +229,20 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
       } finally { processing = false; }
     }, 100, { label: 'Run controls', onError: (_error, failures) => { if (failures >= 3) stop('persistence_failure'); } });
     let attempts = 0;
+    // Codex-style goal persistence: upstream Codex keeps a goal active and takes more
+    // turns until it is genuinely done -- it has no "blocked -> halt -> manual resume" step.
+    // BZZY's native adapter can surface a reason-less "blocked" from the backend between
+    // turns; treat that as a transient state and auto-resume the same native thread (its
+    // context intact) instead of ending the hunt. Bounded so a backend that is truly stuck,
+    // or re-blocks with no real progress, still stops for review.
+    let nativeResumes = 0, emptyResumes = 0, tokensAtResume = 0;
+    const maxNativeResumes = session.contract?.limits?.maxNativeResumes ?? 200;
+    const maxEmptyResumes = 3;
     try {
       do {
         const Engine = provider.backend === 'claude' ? ClaudeEngine : CodexEngine;
         engine = new Engine(provider, session, options, recorded);
-        if (provider.backend === 'codex') { indicator.start(); await engine.run(prompt, { goal, resumeGoal: resumeGoal || attempts > 0 }); if (engine.interrupted) stopping ||= engine.stopReason || session.goal?.reason || 'interrupted'; }
+        if (provider.backend === 'codex') { indicator.start(); await engine.run(prompt, { goal, resumeGoal: resumeGoal || attempts > 0 || nativeResumes > 0 }); if (engine.interrupted) stopping ||= engine.stopReason || session.goal?.reason || 'interrupted'; }
         else {
           let turns = 0;
           do {
@@ -254,6 +263,22 @@ export async function runSession(provider, session, options, ui, prompt, { goal 
         }
         await engine.close(); engine = null;
         if (fullText) { artifact(session, fullText, 'agent-output'); fullText = ''; }
+        if (goal && !stopping && session.goal.status === 'blocked' && session.goal.reason === 'native_blocked'
+          && session.goal.nativeBlocker && session.goal.nativeBlocker.reasonAvailable === false
+          && nativeResumes < maxNativeResumes && emptyResumes < maxEmptyResumes) {
+          const tokensNow = session.goal.tokensUsed || 0;
+          // A resume that produced no real model work means the backend is re-blocking in a
+          // tight loop rather than making progress; count those and give up after a few.
+          emptyResumes = tokensNow - tokensAtResume < 2000 ? emptyResumes + 1 : 0;
+          tokensAtResume = tokensNow; nativeResumes++;
+          if (emptyResumes < maxEmptyResumes) {
+            session.goal.status = 'active';
+            delete session.goal.reason; delete session.goal.lastBlocker; delete session.goal.nativeBlocker;
+            saveSession(session);
+            recorded.event('info', { message: `Native backend reported a reason-less block; keeping the goal active and continuing the investigation (auto-resume ${nativeResumes}/${maxNativeResumes}).` });
+            continue;
+          }
+        }
         if (!goal || stopping || session.goal.status !== 'verifying') break;
         session.executionState = 'verifying'; saveSession(session);
         session.acceptance = await assessCompletion(session, { signal: abort.signal });
